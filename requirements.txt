@@ -30,7 +30,7 @@ rq==3.0.0
 fastapi==0.165.0
 uvicorn[standard]==0.55.0
 tenacity==9.2.1
-httpx==0.28.1
+httpx==0.29.0
 pytest==9.2.0
 pytest-cov==7.1.0
 pytest-mock==3.17.0
