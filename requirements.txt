@@ -25,7 +25,7 @@ onnxruntime-openvino==1.24.1; sys_platform == "linux" and platform_machine == "x
 onnxruntime==1.32.0; sys_platform != "linux" or platform_machine != "x86_64"
 rq==3.0.0
 fastapi==0.165.0
-uvicorn[standard]==0.54.0
+uvicorn[standard]==0.55.0
 tenacity==9.2.1
 httpx==0.28.1
 pytest==9.2.0
