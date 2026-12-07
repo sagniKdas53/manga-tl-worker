@@ -9,3 +9,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # paddlepaddle has no build past Python 3.13, so a newer base image breaks the image build
+    # (worker #93, reverted in #97). Drop this once paddlepaddle publishes wheels for it.
+    ignore:
+      - dependency-name: "python"
+        versions: [">=3.14"]
