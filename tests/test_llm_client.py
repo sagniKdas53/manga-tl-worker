@@ -398,6 +398,65 @@ def test_400_degrades_json_schema_to_json_object_and_succeeds(mock_post, no_retr
 
 
 @patch("worker.services.llm_client.requests.post")
+def test_a_schema_downgrade_is_remembered_for_the_next_client(mock_post, no_retry_sleep):
+    """AUDIT-W15 (manga-tl#193): a client is built per call, so the downgrade has to outlive it.
+    Otherwise every request to a model that rejects json_schema pays one failed call first."""
+    sent: list[dict] = []
+
+    bad = MagicMock(status_code=400, text="unsupported response_format")
+    good = MagicMock(status_code=200)
+    good.json.return_value = {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+    def record(*_args, **kwargs):
+        sent.append(copy.deepcopy(kwargs["json"]))
+        return bad if len(sent) == 1 else good
+
+    mock_post.side_effect = record
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    first = LLMClient(provider="openrouter", api_key="k", model="m")
+    assert first.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema) is not None
+    assert len(sent) == 2
+
+    second = LLMClient(provider="openrouter", api_key="k", model="m")
+    assert second.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema) is not None
+    # One call, straight to plain JSON: no second failed json_schema attempt.
+    assert len(sent) == 3
+    assert sent[2]["response_format"] == {"type": "json_object"}
+    assert sent[2]["plugins"] == [{"id": "response-healing"}]
+
+    # Another model on the same provider still gets the schema.
+    other = LLMClient(provider="openrouter", api_key="k", model="other")
+    assert other.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema) is not None
+    assert sent[3]["response_format"]["type"] == "json_schema"
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_an_anthropic_downgrade_is_remembered_too(mock_post, no_retry_sleep):
+    bad = MagicMock(status_code=400, text="output_config not supported")
+    good = MagicMock(status_code=200)
+    good.json.return_value = {"content": [{"type": "text", "text": "ok"}], "usage": {}}
+    sent: list[dict] = []
+
+    def record(*_args, **kwargs):
+        sent.append(copy.deepcopy(kwargs["json"]))
+        return bad if len(sent) == 1 else good
+
+    mock_post.side_effect = record
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    LLMClient(provider="anthropic", api_key="k", model="m").complete(
+        messages=[{"role": "user", "content": "Hi"}], response_schema=schema
+    )
+    LLMClient(provider="anthropic", api_key="k", model="m").complete(
+        messages=[{"role": "user", "content": "Hi"}], response_schema=schema
+    )
+    assert "output_config" in sent[0]
+    assert "output_config" not in sent[-1]
+    assert len(sent) == 3
+
+
+@patch("worker.services.llm_client.requests.post")
 def test_content_refusal_is_not_mistaken_for_an_unsupported_schema(mock_post, no_retry_sleep):
     """Alibaba's content filter answers 400 data_inspection_failed. Degrading json_schema and
     retrying only sends the same refused content again; it must fail once and fast."""

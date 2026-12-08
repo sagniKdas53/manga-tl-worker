@@ -27,3 +27,14 @@ def _isolate_ocr_merge_threshold(monkeypatch):
     environment. A developer with the deployed value exported (docker-compose.yml sets 1.0, double
     the code default) would silently test a different configuration than CI does."""
     monkeypatch.delenv("OCR_MERGE_THRESHOLD", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _forget_degraded_formats():
+    """`DEGRADED_FORMATS` lives for the worker's lifetime, so one test's 400 would otherwise make
+    every later test with the same provider and model skip json_schema."""
+    from worker.services import llm_client
+
+    llm_client.DEGRADED_FORMATS.clear()
+    yield
+    llm_client.DEGRADED_FORMATS.clear()
