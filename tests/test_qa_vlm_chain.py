@@ -207,3 +207,29 @@ def test_qa_bypass_leaves_rejected_and_uncertain_regions_alone():
     payload = post.call_args.kwargs["json"]
     assert [r["regionId"] for r in payload["qaResults"]] == ["u-3"]
     assert payload["qaTargetIds"] == ["u-3"]
+
+
+def test_a_model_past_its_deadline_hands_over_to_the_next(qa_env):
+    """AUDIT-W16 (manga-tl#194): a slow model must not hold the job; the chain moves on."""
+    import threading
+    import time
+
+    release = threading.Event()
+    answers = iter([None, json.dumps({"results": [_verdict("1")], "uncertainChecks": []})])
+
+    def slow_then_fast(*_args, **_kwargs):
+        reply = next(answers)
+        if reply is None:
+            release.wait(5)  # the slow model; let it go at the end so no thread outlives the test
+        return reply
+
+    with patch("worker.handlers.qa.QA_VLM_MODEL_DEADLINE_S", 0.2):
+        start = time.monotonic()
+        with patch("worker.handlers.qa.try_cloud_ai_vision", side_effect=slow_then_fast):
+            payload, _, _ = qa_env([_region("u-1", 1)], [])
+        elapsed = time.monotonic() - start
+    release.set()
+
+    assert elapsed < 3
+    assert [r["regionId"] for r in payload["qaResults"]] == ["u-1"]
+    assert payload["qaResponseIntegrity"]["complete"] is True
