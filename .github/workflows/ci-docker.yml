@@ -59,9 +59,6 @@ jobs:
         env:
           OWNER: ${{ github.repository_owner }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -100,9 +97,10 @@ jobs:
           # Carries org.opencontainers.image.source, which is what links the GHCR package back
           # to this repository.
           labels: ${{ steps.meta-ghcr.outputs.labels }}
-          # requirements.txt selects PaddleOCR/PaddlePaddle on amd64 and RapidOCR/ONNX
-          # Runtime on Linux ARM64. Keep both manifests under the same image tag.
-          platforms: linux/amd64,linux/arm64
+          # amd64 only while ARM64 is parked (#63): no ARM64 worker is deployed, so the emulated
+          # arm64 build was work nothing used. requirements.txt still selects RapidOCR on Linux
+          # ARM64. When ARM64 comes back, put `linux/arm64` and the QEMU step back (#74).
+          platforms: linux/amd64
           # Every push otherwise minted an `unknown/unknown` attestation manifest that no tag
           # references and nothing reclaims. Drop this line to get SLSA provenance back.
           provenance: false
