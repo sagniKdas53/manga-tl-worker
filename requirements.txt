@@ -12,10 +12,13 @@ paddleocr==3.7.0; sys_platform != "linux" or (platform_machine != "aarch64" and 
 paddlepaddle==3.3.1; sys_platform != "linux" or (platform_machine != "aarch64" and platform_machine != "arm64")
 numpy==2.3.5
 requests==2.34.2
-# RapidOCR declares the non-headless opencv-python distribution; use one OpenCV
-# flavor per architecture so pip does not install two packages that share the cv2 namespace.
+# One OpenCV distribution per architecture, because every flavour installs into the same `cv2`
+# package and the last one written wins. RapidOCR (ARM) declares opencv-python. paddleocr (x86)
+# pulls in paddlex, which requires opencv-contrib-python==4.10.0.84 exactly, so that is what runs
+# there: pinning any other flavour on x86 only adds a second package whose files may or may not
+# win, depending on install order (#62). CI checks that exactly one is installed, at this version.
 opencv-python==5.0.0.93; sys_platform == "linux" and (platform_machine == "aarch64" or platform_machine == "arm64")
-opencv-python-headless==5.1.0.95; sys_platform != "linux" or (platform_machine != "aarch64" and platform_machine != "arm64")
+opencv-contrib-python==4.10.0.84; sys_platform != "linux" or (platform_machine != "aarch64" and platform_machine != "arm64")
 psutil==7.2.2
 # x86-64 Linux runs the local ONNX models (YOLO, CTD, AOT) on Intel's OpenVINO execution provider:
 # same masks, about 1.5x faster than stock ORT once denormals are flushed (services/onnx_session.py). The two
