@@ -389,10 +389,34 @@ def process_translation(job_data):
     # Check if all translations failed
     failed_count = sum(1 for t in translations if t.get("translationFailed"))
     all_failed = failed_count > 0 and failed_count == len(translations)
+
+    # AUDIT-B13 and manga-tl#312. Retry only when another attempt could answer differently, and
+    # decide that *before* the callback.
+    #
+    # A region rejected on content is not worth re-asking: by this line it has had three attempts
+    # (batch, batch retry, then an individual call through the fallback models). A region that got
+    # no answer at all is worth re-asking, because what stopped it was a timeout, a 429, a 5xx or a
+    # malformed response, and that clears.
+    #
+    # This used to post the callback first and raise afterwards. The backend answers an all-failed
+    # callback by marking the job COMPLETED ("No translatable text"), so the retry that followed was
+    # refused with a 409 as a stale attempt, and the page ended looking finished with nothing on it.
+    # Raising first leaves the job PROCESSING, so `rq_tasks` can re-queue it as the next attempt,
+    # or mark it FAILED with this reason once the attempts run out.
     if all_failed:
+        unavailable = [
+            rid
+            for rid, reason in failure_reasons.items()
+            if reason == "unavailable" and resolved_translations.get(rid) is None
+        ]
+        if unavailable:
+            raise RuntimeError(
+                f"No region produced a translation and {len(unavailable)} of {failed_count} got no "
+                "answer at all (provider timeout, rate limit or malformed response) — retrying"
+            )
         logger.warning(
-            f"{req_prefix}No region produced a translation ({failed_count} of {len(translations)}) — "
-            "reporting to the backend as a warning"
+            f"{req_prefix}No region produced a translation ({failed_count} of {len(translations)}), "
+            "all rejected on content — reporting to the backend as a warning"
         )
 
     callback_payload = {
@@ -441,36 +465,3 @@ def process_translation(job_data):
     except Exception as e:
         logger.error(f"{req_prefix}Failed to post callback to backend: {e}")
         raise
-
-    # AUDIT-B13, corrected. Raise only when another attempt could answer differently.
-    #
-    # The original fix removed this raise outright, on the reasoning that "a page whose only
-    # regions were an SFX, a watermark or an OCR misfire has not failed at all". That case is
-    # real but it never reaches this line: `should_typeset_region` resolves a skipped SFX to an
-    # empty string and `should_translate_region` resolves garbage to its original text, both of
-    # which are non-None, so those regions are not `translationFailed` and `all_failed` stays
-    # False. What actually reaches here is every region having been *sent* and come back with
-    # nothing -- including a provider outage, where suppressing the raise marked the job
-    # COMPLETED and left the page permanently untranslated with no retry and no failed row.
-    #
-    # So the two are separated rather than conflated. A region rejected on content is not worth
-    # re-asking: by this line it has had three attempts -- batch, batch retry, then an individual
-    # call through the fallback models -- and a whole-job retry is three more rounds of the same
-    # question. A region that got no answer at all is worth re-asking, because the thing that
-    # stopped it was a timeout or a 429 and that clears.
-    #
-    # The callback above has already gone out either way, carrying allFailed/failedCount/
-    # totalCount, so the backend can raise its WARNING notification off a page that is genuinely
-    # untranslatable.
-    if all_failed:
-        unavailable = [
-            rid
-            for rid, reason in failure_reasons.items()
-            if reason == "unavailable" and resolved_translations.get(rid) is None
-        ]
-        if unavailable:
-            raise RuntimeError(
-                f"No region produced a translation and {len(unavailable)} of {failed_count} got no "
-                "answer at all (provider timeout, rate limit or malformed response) — retrying"
-            )
-        logger.warning(f"{req_prefix}Translation job finished with nothing translated; leaving the page as it is")

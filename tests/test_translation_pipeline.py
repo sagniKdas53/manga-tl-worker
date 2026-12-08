@@ -809,7 +809,8 @@ def test_a_page_that_got_no_answer_at_all_still_raises_for_retry(
     attempt can genuinely succeed. Suppressing this marked the job COMPLETED and left the page
     permanently untranslated with no retry and no failed row.
 
-    The callback still goes out first, so the backend sees the attempt either way.
+    manga-tl#312: the raise comes *before* the callback. An all-failed callback makes the backend
+    mark the job COMPLETED, which then refuses the retry with a 409 as a stale attempt.
     """
     mock_tl_config.provider = "gemini"
     mock_tl_config.resolve_key.return_value = "fake-gemini-key"
@@ -838,10 +839,9 @@ def test_a_page_that_got_no_answer_at_all_still_raises_for_retry(
             }
         )
 
-    # The backend was still told, before the raise.
-    payload = mock_post.call_args[1]["json"]
-    assert payload["allFailed"] is True
-    assert payload["failedCount"] == 1
+    # No callback: the job stays PROCESSING so the retry is accepted as the next attempt.
+    callback_urls = [c.args[0] for c in mock_post.call_args_list if c.args]
+    assert not any(url.endswith("/translation") for url in callback_urls)
 
 
 @patch("worker.utils.rate_limit.get_job_costs", return_value=[])
