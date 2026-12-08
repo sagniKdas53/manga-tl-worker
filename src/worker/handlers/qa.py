@@ -49,6 +49,9 @@ def _ask_vlm_with_deadline(label, fn, *args):
     this job. Python can't stop a thread, so a call that misses the deadline is abandoned, not
     cancelled: it finishes on its own (bounded by the per-request timeouts) and its reply is
     dropped. The next model in the chain starts straight away.
+
+    Only cloud calls go through here. A local call holds the local-LLM lock, and an abandoned one
+    would still take it after the deadline, so local models run without one.
     """
     start = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qa-vlm")
@@ -59,6 +62,7 @@ def _ask_vlm_with_deadline(label, fn, *args):
         logger.warning(
             f"[QA] VLM '{label}' gave no answer within {QA_VLM_MODEL_DEADLINE_S:.0f}s; moving on to the next model"
         )
+        future.add_done_callback(lambda _f: _log_late_vlm_call(label, start))
         return None
     except Exception as e:
         logger.error(f"[QA] VLM '{label}' failed after {time.monotonic() - start:.1f}s: {e}")
@@ -68,6 +72,15 @@ def _ask_vlm_with_deadline(label, fn, *args):
     outcome = "answered" if reply else "gave no usable reply"
     logger.info(f"[QA] VLM '{label}' {outcome} in {time.monotonic() - start:.1f}s")
     return reply
+
+
+def _log_late_vlm_call(label, start):
+    # The abandoned call may still be billed. If it lands after this job has reported its usage,
+    # that cost is missing from the job's totals; this line is the only trace of it.
+    logger.warning(
+        f"[QA] VLM '{label}' finished {time.monotonic() - start:.1f}s after it started, past the deadline; "
+        "its reply was dropped and its cost may be missing from this job's usage report"
+    )
 
 
 # `directFix` and `escalation` used to be optional, and the model simply never emitted them: the
@@ -905,14 +918,8 @@ You MUST return a JSON object containing a "results" key with an array of object
     local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
 
     if not qa_response_vlm and local_vlm_model and (is_explicit_local or not disable_local):
-        qa_response_vlm = _ask_vlm_with_deadline(
-            f"local {local_vlm_model}",
-            try_local_vlm_vision,
-            local_vlm_model,
-            prompt_vlm,
-            combined_base64,
-            QA_VLM_JSON_SCHEMA,
-        )
+        # Local calls run without the deadline: see ask() in _process_qa_vlm.
+        qa_response_vlm = try_local_vlm_vision(local_vlm_model, prompt_vlm, combined_base64, QA_VLM_JSON_SCHEMA)
 
     results_vlm = []
     uncertain_checks = []
@@ -1422,14 +1429,9 @@ def _process_qa_vlm(job_data):
             local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
             if not local_vlm_model:
                 return None
-            return _ask_vlm_with_deadline(
-                f"local {local_vlm_model}",
-                try_local_vlm_vision,
-                local_vlm_model,
-                prompt,
-                combined_base64,
-                QA_VLM_JSON_SCHEMA,
-            )
+            # No deadline here: a local call holds the local-LLM lock, and an abandoned one
+            # would keep taking it after the chain had moved on.
+            return try_local_vlm_vision(local_vlm_model, prompt, combined_base64, QA_VLM_JSON_SCHEMA)
         return _ask_vlm_with_deadline(
             model,
             _qa_cloud_vlm,
