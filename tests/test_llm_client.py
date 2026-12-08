@@ -457,6 +457,30 @@ def test_an_anthropic_downgrade_is_remembered_too(mock_post, no_retry_sleep):
 
 
 @patch("worker.services.llm_client.requests.post")
+def test_a_downgrade_that_also_fails_is_not_remembered(mock_post, no_retry_sleep):
+    """A 400 can have other causes (a bad message, a size limit). If plain JSON fails the same
+    way, the schema was not the problem, so later clients must still try json_schema first."""
+    sent: list[dict] = []
+
+    def record(*_args, **kwargs):
+        sent.append(copy.deepcopy(kwargs["json"]))
+        return MagicMock(status_code=400, text="bad request")
+
+    mock_post.side_effect = record
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    client = LLMClient(provider="openrouter", api_key="k", model="m")
+    assert client.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema) is None
+    assert len(sent) == 2
+    assert sent[1]["response_format"] == {"type": "json_object"}
+    assert ("openrouter", "m") not in llm_client.DEGRADED_FORMATS
+
+    again = LLMClient(provider="openrouter", api_key="k", model="m")
+    again.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema)
+    assert sent[2]["response_format"]["type"] == "json_schema"
+
+
+@patch("worker.services.llm_client.requests.post")
 def test_content_refusal_is_not_mistaken_for_an_unsupported_schema(mock_post, no_retry_sleep):
     """Alibaba's content filter answers 400 data_inspection_failed. Degrading json_schema and
     retrying only sends the same refused content again; it must fail once and fast."""
