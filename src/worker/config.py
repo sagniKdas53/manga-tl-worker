@@ -752,7 +752,11 @@ LOCAL_VLM_MODEL = os.environ.get("LOCAL_VLM_MODEL", "").strip()
 # QA Configuration
 # Modes: "none" = skip QA, "llm" = text-only LLM review,
 # "vlm" = full vision review, "auto" = auto-detect based on capabilities.
-QA_MODE = os.environ.get("QA_MODE", "auto").lower().strip()
+# Every paged QA job carries its own qaMode from the backend (Settings, or a chapter or series
+# override), and that is the one way to choose it. This value is only the fallback for a job that
+# carries none. It used to come from a QA_MODE env var, which looked like a switch but was ignored
+# for every real job (manga-tl#318), so it is no longer read.
+QA_MODE = "auto"
 
 # QA Mode Auto-Detection Logic:
 # Decides between "vlm", "llm", or "none" dynamically at startup
