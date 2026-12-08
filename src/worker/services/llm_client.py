@@ -404,8 +404,10 @@ class LLMClient:
             payload["session_id"] = session_id
 
     def _remember_degraded_format(self) -> None:
+        # Only this client steps down for now. The pair joins DEGRADED_FORMATS once a degraded
+        # request actually succeeds, so a 400 that had another cause does not pin the model to
+        # the weaker format for every later client.
         self._degraded_format = True
-        DEGRADED_FORMATS.add((self.provider, self.model))
 
     @retry(
         stop=stop_after_attempt(3),
@@ -469,6 +471,8 @@ class LLMClient:
         if response.status_code >= 400:
             raise PermanentAPIError(f"Client error: {response.status_code} — {response.text}")
 
+        if self._degraded_format:
+            DEGRADED_FORMATS.add((self.provider, self.model))
         return self._parse_response(response.json(), time.perf_counter() - start)
 
     def _relax_routing(self, payload: dict, detail: str) -> None:
