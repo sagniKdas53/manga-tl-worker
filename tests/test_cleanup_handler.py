@@ -251,3 +251,34 @@ def test_the_cleanup_mode_reaches_reconstruction():
     ):
         process_cleanup({**_job(source, regions), "cleanupMode": "AOT"})
     assert reconstruct.call_args.kwargs["mode"] == "aot"
+
+
+def test_the_job_halo_switch_reaches_reconstruction_and_falls_back_to_the_env_default():
+    """System Settings and series/chapter overrides send `cleanupHaloGrow` on the cleanup job; a job
+    queued before that setting existed keeps CLEANUP_HALO_GROW."""
+    from worker.handlers import cleanup
+
+    assert cleanup.halo_grow_for({"cleanupHaloGrow": False}) is False
+    assert cleanup.halo_grow_for({"cleanupHaloGrow": True}) is True
+    assert cleanup.halo_grow_for({"cleanupHaloGrow": " False "}) is False
+    with patch("worker.handlers.cleanup.CLEANUP_HALO_GROW", True):
+        assert cleanup.halo_grow_for({}) is True
+        assert cleanup.halo_grow_for({"cleanupHaloGrow": None}) is True
+        assert cleanup.halo_grow_for({"cleanupHaloGrow": "maybe"}) is True
+    with patch("worker.handlers.cleanup.CLEANUP_HALO_GROW", False):
+        assert cleanup.halo_grow_for({}) is False
+
+    source = _source_bytes()
+    response = MagicMock(content=source)
+    result = CleanupResult(mask_png=b"m", patch_png=b"p", bounds={"x": 1, "y": 2}, diagnostics=[])
+    regions = [
+        {"regionId": "a", "inputDigest": "a-d", "x": 1, "y": 2, "width": 3, "height": 4, "policyAction": "replace"}
+    ]
+    with (
+        patch("worker.handlers.cleanup.requests.get", return_value=response),
+        patch("worker.handlers.cleanup.requests.post"),
+        patch("worker.handlers.cleanup.reconstruct_region", return_value=result) as reconstruct,
+        patch("worker.handlers.cleanup.minio_client"),
+    ):
+        process_cleanup({**_job(source, regions), "cleanupHaloGrow": False})
+    assert reconstruct.call_args.kwargs["config"].halo_grow is False
