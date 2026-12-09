@@ -68,6 +68,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # #62: every OpenCV flavour installs into the same `cv2` package, so two of them means the
+      # version that runs depends on install order. Exactly one, at the version requirements.txt pins.
+      - name: Check there is exactly one OpenCV, at the pinned version
+        run: |
+          python - <<'PY'
+          import re
+          from importlib.metadata import distributions
+
+          import cv2
+
+          installed = sorted({d.metadata["Name"].lower() for d in distributions() if d.metadata["Name"].lower().startswith("opencv")})
+          pin = re.search(r"^opencv-contrib-python==([\d.]+)", open("requirements.txt").read(), re.M).group(1)
+          print(f"OpenCV distributions: {installed}; cv2 {cv2.__version__}; pinned {pin}")
+          assert installed == ["opencv-contrib-python"], installed
+          assert pin.startswith(cv2.__version__ + "."), (cv2.__version__, pin)
+          PY
+
       - name: Lint (ruff)
         run: ruff check .
 

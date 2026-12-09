@@ -4,6 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # paddlex pins opencv-contrib-python==4.10.0.84 exactly, so any bump here breaks the install
+    # (#62). Move it together with paddleocr/paddlex instead.
+    ignore:
+      - dependency-name: "opencv-contrib-python"
 
   - package-ecosystem: "docker"
     directory: "/"
