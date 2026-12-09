@@ -1,10 +1,14 @@
 import base64
+import contextvars
 import copy
 import hashlib
 import io
 import json
 import logging
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
 import requests
 from PIL import Image
@@ -31,6 +35,53 @@ from worker.services.translation import (
 from worker.utils.image import download_image
 
 logger = logging.getLogger(__name__)
+
+# AUDIT-W16 (manga-tl#194). Each HTTP request has its own timeout, but the retries around it don't
+# share one, so a slow or silent model could hold a QA job for minutes (GLM once took 170-244 s)
+# before the chain moved on. This caps one model's whole turn, retries included.
+QA_VLM_MODEL_DEADLINE_S = float(os.environ.get("QA_VLM_MODEL_DEADLINE_S", "55"))
+
+
+def _ask_vlm_with_deadline(label, fn, *args):
+    """Run one vision QA call, giving up on it after QA_VLM_MODEL_DEADLINE_S.
+
+    The call runs in its own thread, in a copy of this job's context so its cost still lands on
+    this job. Python can't stop a thread, so a call that misses the deadline is abandoned, not
+    cancelled: it finishes on its own (bounded by the per-request timeouts) and its reply is
+    dropped. The next model in the chain starts straight away.
+
+    Only cloud calls go through here. A local call holds the local-LLM lock, and an abandoned one
+    would still take it after the deadline, so local models run without one.
+    """
+    start = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qa-vlm")
+    future = pool.submit(contextvars.copy_context().run, fn, *args)
+    try:
+        reply = future.result(timeout=QA_VLM_MODEL_DEADLINE_S)
+    except FutureTimeout:
+        logger.warning(
+            f"[QA] VLM '{label}' gave no answer within {QA_VLM_MODEL_DEADLINE_S:.0f}s; moving on to the next model"
+        )
+        future.add_done_callback(lambda _f: _log_late_vlm_call(label, start))
+        return None
+    except Exception as e:
+        logger.error(f"[QA] VLM '{label}' failed after {time.monotonic() - start:.1f}s: {e}")
+        return None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    outcome = "answered" if reply else "gave no usable reply"
+    logger.info(f"[QA] VLM '{label}' {outcome} in {time.monotonic() - start:.1f}s")
+    return reply
+
+
+def _log_late_vlm_call(label, start):
+    # The abandoned call may still be billed. If it lands after this job has reported its usage,
+    # that cost is missing from the job's totals; this line is the only trace of it.
+    logger.warning(
+        f"[QA] VLM '{label}' finished {time.monotonic() - start:.1f}s after it started, past the deadline; "
+        "its reply was dropped and its cost may be missing from this job's usage report"
+    )
+
 
 # `directFix` and `escalation` used to be optional, and the model simply never emitted them: the
 # 20260803-084755 run produced qaStatus "direct_fix" 10 times with zero directFix payloads and
@@ -837,8 +888,16 @@ You MUST return a JSON object containing a "results" key with an array of object
     def attempt_vlm(prov, model_override=None):
         user_model = model_override or job_data.get("qaVlmModel") or QA_CONFIG.vlm_model
         # AUDIT-Q3: see attempt_llm — same phantom cache key, same hardcoded (hit=False).
-        return _qa_cloud_vlm(
-            prov, vlm_api_key, user_model, prompt_vlm, combined_base64, routing_strategy, QA_VLM_JSON_SCHEMA
+        return _ask_vlm_with_deadline(
+            user_model,
+            _qa_cloud_vlm,
+            prov,
+            vlm_api_key,
+            user_model,
+            prompt_vlm,
+            combined_base64,
+            routing_strategy,
+            QA_VLM_JSON_SCHEMA,
         )
 
     if provider:
@@ -859,10 +918,8 @@ You MUST return a JSON object containing a "results" key with an array of object
     local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
 
     if not qa_response_vlm and local_vlm_model and (is_explicit_local or not disable_local):
-        try:
-            qa_response_vlm = try_local_vlm_vision(local_vlm_model, prompt_vlm, combined_base64, QA_VLM_JSON_SCHEMA)
-        except Exception as e:
-            logger.error(f"[QA] VLM QA via Local VLM failed: {e}")
+        # Local calls run without the deadline: see ask() in _process_qa_vlm.
+        qa_response_vlm = try_local_vlm_vision(local_vlm_model, prompt_vlm, combined_base64, QA_VLM_JSON_SCHEMA)
 
     results_vlm = []
     uncertain_checks = []
@@ -1372,12 +1429,20 @@ def _process_qa_vlm(job_data):
             local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
             if not local_vlm_model:
                 return None
-            try:
-                return try_local_vlm_vision(local_vlm_model, prompt, combined_base64, QA_VLM_JSON_SCHEMA)
-            except Exception as e:
-                logger.error(f"[QA] VLM QA via Local VLM failed: {e}")
-                return None
-        return _qa_cloud_vlm(provider, api_key, model, prompt, combined_base64, routing_strategy, QA_VLM_JSON_SCHEMA)
+            # No deadline here: a local call holds the local-LLM lock, and an abandoned one
+            # would keep taking it after the chain had moved on.
+            return try_local_vlm_vision(local_vlm_model, prompt, combined_base64, QA_VLM_JSON_SCHEMA)
+        return _ask_vlm_with_deadline(
+            model,
+            _qa_cloud_vlm,
+            provider,
+            api_key,
+            model,
+            prompt,
+            combined_base64,
+            routing_strategy,
+            QA_VLM_JSON_SCHEMA,
+        )
 
     local_only = provider in ("ollama", "lmstudio")
     chain: list[str | None] = [None] if local_only else []

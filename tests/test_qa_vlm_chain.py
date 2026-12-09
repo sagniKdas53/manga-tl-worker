@@ -207,3 +207,75 @@ def test_qa_bypass_leaves_rejected_and_uncertain_regions_alone():
     payload = post.call_args.kwargs["json"]
     assert [r["regionId"] for r in payload["qaResults"]] == ["u-3"]
     assert payload["qaTargetIds"] == ["u-3"]
+
+
+def test_a_model_past_its_deadline_hands_over_to_the_next(qa_env):
+    """AUDIT-W16 (manga-tl#194): a slow model must not hold the job; the chain moves on."""
+    import threading
+    import time
+
+    release = threading.Event()
+    answers = iter([None, json.dumps({"results": [_verdict("1")], "uncertainChecks": []})])
+
+    def slow_then_fast(*_args, **_kwargs):
+        reply = next(answers)
+        if reply is None:
+            release.wait(5)  # the slow model; let it go at the end so no thread outlives the test
+        return reply
+
+    with patch("worker.handlers.qa.QA_VLM_MODEL_DEADLINE_S", 0.2):
+        start = time.monotonic()
+        with patch("worker.handlers.qa.try_cloud_ai_vision", side_effect=slow_then_fast):
+            payload, _, _ = qa_env([_region("u-1", 1)], [])
+        elapsed = time.monotonic() - start
+    release.set()
+
+    assert elapsed < 3
+    assert [r["regionId"] for r in payload["qaResults"]] == ["u-1"]
+    assert payload["qaResponseIntegrity"]["complete"] is True
+
+
+def test_a_local_model_is_not_cut_off_by_the_deadline(qa_env, monkeypatch):
+    """Codex review on worker#115: an abandoned local call would still take the local-LLM lock
+    after the chain moved on, so local models run without the deadline."""
+    import time
+
+    monkeypatch.setenv("LOCAL_VLM_MODEL", "local-vlm")
+    verdict = json.dumps({"results": [_verdict("1")], "uncertainChecks": []})
+
+    def slow_local(*_args, **_kwargs):
+        time.sleep(0.4)
+        return verdict
+
+    with (
+        patch("worker.handlers.qa.QA_VLM_MODEL_DEADLINE_S", 0.1),
+        patch("worker.handlers.qa.try_cloud_ai_vision", return_value=None),
+        patch("worker.handlers.qa.try_local_vlm_vision", side_effect=slow_local) as local,
+    ):
+        payload, _, _ = qa_env([_region("u-1", 1)], [], {"qaProvider": "ollama"})
+
+    assert local.called
+    assert [r["regionId"] for r in payload["qaResults"]] == ["u-1"]
+
+
+def test_a_call_that_lands_after_the_deadline_is_logged(caplog):
+    """Codex review on worker#115: the late call's cost can miss the job's report, so say so."""
+    import threading
+    import time
+
+    from worker.handlers.qa import _ask_vlm_with_deadline
+
+    release = threading.Event()
+
+    def slow():
+        release.wait(5)
+        return "late"
+
+    with patch("worker.handlers.qa.QA_VLM_MODEL_DEADLINE_S", 0.1), caplog.at_level("WARNING"):
+        assert _ask_vlm_with_deadline("m", slow) is None
+        release.set()
+        for _ in range(50):
+            if any("past the deadline" in r.getMessage() for r in caplog.records):
+                break
+            time.sleep(0.05)
+    assert any("past the deadline" in r.getMessage() for r in caplog.records)
