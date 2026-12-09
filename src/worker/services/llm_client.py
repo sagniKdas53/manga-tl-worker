@@ -127,6 +127,12 @@ PROVIDER_CONSECUTIVE_429S: dict[str, int] = {}
 # one short-circuits without sleeping.
 PROVIDER_AUTH_FAILURES: dict[str, float] = {}
 
+# (provider, model) pairs that answered 400 to a structured-output request, so every later call
+# asks in the plainer form straight away (AUDIT-W15, manga-tl#193). A client is built per call, so
+# a flag on the client alone was forgotten and each request paid one failed call first. Kept for
+# the worker's lifetime: a model's support for json_schema doesn't change between calls.
+DEGRADED_FORMATS: set[tuple[str, str]] = set()
+
 COOLDOWN_BASE_SECONDS = 10.0
 COOLDOWN_MAX_SECONDS = 120.0
 # Long enough to cover the whole retry ladder above a single job, short enough that fixing the key
@@ -226,7 +232,7 @@ class LLMClient:
         if extra := provider_info.get("extra_headers"):
             self.headers.update(extra)
 
-        self._degraded_format = False
+        self._degraded_format = (self.provider, self.model) in DEGRADED_FORMATS
         # What a 404 from OpenRouter's routing has turned off for this client's calls: "hosts" (the
         # quantization and ignore filters), "reasoning", "require_parameters". See _relax_routing.
         self._relaxed_routing: set[str] = set()
@@ -314,7 +320,12 @@ class LLMClient:
                     },
                 )
 
-            if response_schema and not self._degraded_format:
+            if response_schema and self._degraded_format:
+                # Remembered from an earlier 400: ask for plain JSON, as the retry after it did.
+                payload["response_format"] = {"type": "json_object"}
+                if self.provider == "openrouter":
+                    payload["plugins"] = [{"id": "response-healing"}]
+            elif response_schema:
                 if self.provider == "nvidia":
                     payload["response_format"] = {"type": "json_object"}
                 else:
@@ -392,6 +403,12 @@ class LLMClient:
         if session_id:
             payload["session_id"] = session_id
 
+    def _remember_degraded_format(self) -> None:
+        # Only this client steps down for now. The pair joins DEGRADED_FORMATS once a degraded
+        # request actually succeeds, so a 400 that had another cause does not pin the model to
+        # the weaker format for every later client.
+        self._degraded_format = True
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=2, min=2, max=30),
@@ -421,7 +438,7 @@ class LLMClient:
                     f"{self.req_prefix}400 with json_schema — degrading to json_object: {response.text[:300]}"
                 )
                 payload["response_format"] = {"type": "json_object"}
-                self._degraded_format = True
+                self._remember_degraded_format()
                 raise TransientAPIError("Degrading json_schema to json_object", status_code=400)
             if "output_config" in payload:
                 # Structured outputs are not available on every Anthropic model, and there is no
@@ -429,7 +446,7 @@ class LLMClient:
                 # system prompt carry it — which is exactly the behaviour before it was added.
                 logger.warning(f"{self.req_prefix}400 with output_config — dropping structured output")
                 payload.pop("output_config")
-                self._degraded_format = True
+                self._remember_degraded_format()
                 raise TransientAPIError("Dropping unsupported output_config", status_code=400)
 
         if response.status_code >= 500:
@@ -454,6 +471,8 @@ class LLMClient:
         if response.status_code >= 400:
             raise PermanentAPIError(f"Client error: {response.status_code} — {response.text}")
 
+        if self._degraded_format:
+            DEGRADED_FORMATS.add((self.provider, self.model))
         return self._parse_response(response.json(), time.perf_counter() - start)
 
     def _relax_routing(self, payload: dict, detail: str) -> None:
