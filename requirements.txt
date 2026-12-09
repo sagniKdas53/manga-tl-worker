@@ -17,7 +17,7 @@ requests==2.34.2
 # pulls in paddlex, which requires opencv-contrib-python==4.10.0.84 exactly, so that is what runs
 # there: pinning any other flavour on x86 only adds a second package whose files may or may not
 # win, depending on install order (#62). CI checks that exactly one is installed, at this version.
-opencv-python==5.0.0.93; sys_platform == "linux" and (platform_machine == "aarch64" or platform_machine == "arm64")
+opencv-python==5.1.0.95; sys_platform == "linux" and (platform_machine == "aarch64" or platform_machine == "arm64")
 opencv-contrib-python==4.10.0.84; sys_platform != "linux" or (platform_machine != "aarch64" and platform_machine != "arm64")
 psutil==7.2.2
 # x86-64 Linux runs the local ONNX models (YOLO, CTD, AOT) on Intel's OpenVINO execution provider:
