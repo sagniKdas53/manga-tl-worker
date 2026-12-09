@@ -13,9 +13,14 @@ import cv2
 import numpy as np
 import requests
 
-from worker.config import CALLBACK_URL, backend_headers, minio_client
+from worker.config import CALLBACK_URL, CLEANUP_HALO_GROW, backend_headers, minio_client
 from worker.job_attempt import record_progress
-from worker.services.cleanup_reconstruct import CleanupResult, CleanupUncertain, reconstruct_region
+from worker.services.cleanup_reconstruct import (
+    CleanupConfig,
+    CleanupResult,
+    CleanupUncertain,
+    reconstruct_region,
+)
 from worker.services.cleanup_review import assess_empty_mask
 from worker.utils.lock import acquire_lock
 
@@ -110,8 +115,27 @@ def _geometry(region: dict) -> tuple[float, float, float, float] | None:
     return values[0], values[1], values[2], values[3]
 
 
+def halo_grow_for(job_data: dict) -> bool:
+    """Whether cleanup erases the outline or glow round lettering on art: the job's
+    `cleanupHaloGrow` (System Settings, or a series/chapter override), else CLEANUP_HALO_GROW for a
+    job queued before that setting existed.
+    """
+    value = job_data.get("cleanupHaloGrow")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return CLEANUP_HALO_GROW
+
+
 def _process_region(
-    image: np.ndarray, page_id: str, region: object, source_language="ja", ocr_model="", mode="auto"
+    image: np.ndarray,
+    page_id: str,
+    region: object,
+    source_language="ja",
+    ocr_model="",
+    mode="auto",
+    config: CleanupConfig | None = None,
 ) -> dict:
     if not isinstance(region, dict):
         return _region_result(region, "failed", ["invalid cleanup region payload"])
@@ -127,7 +151,7 @@ def _process_region(
     if geometry is None:
         return _region_result(region, "failed", ["cleanup region lacks usable geometry"])
     try:
-        result = reconstruct_region(image, *geometry, mode=mode)
+        result = reconstruct_region(image, *geometry, mode=mode, config=config)
         if result is None:
             # A degenerate crop or model failure is distinct from an uncertain empty mask.
             # R2's flat-plate/halo behaviour for this region
@@ -176,6 +200,8 @@ def process_cleanup(job_data: dict) -> None:
             outcomes = [_region_result(region, "failed", [str(exc)]) for region in regions]
         else:
             outcomes = []
+            # One config per job: the halo switch also picks the recipe the patch records.
+            config = CleanupConfig(halo_grow=halo_grow_for(job_data))
             # node_scoped, and the same lock name process_ocr uses. Before R3 this CTD/AOT work ran
             # *inside* the OCR job and was covered by that lock; moving it to its own job would
             # otherwise let a cleanup page and an OCR page run their local models concurrently on
@@ -191,6 +217,7 @@ def process_cleanup(job_data: dict) -> None:
                             job_data.get("sourceLanguage") or "ja",
                             job_data.get("ocrModel") or "",
                             mode=mode,
+                            config=config,
                         )
                     )
                     # Cleanup is the longest stage on the page and makes no network calls while
