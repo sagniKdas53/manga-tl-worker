@@ -30,6 +30,7 @@ from worker.services.refusal import (
     classify_structured,
     classify_text,
     record_refusal_outcome,
+    refusal_counts,
 )
 from worker.services.region_policy import select_region_action
 from worker.services.translation import (
@@ -466,25 +467,36 @@ def _verdict_refusal(result):
     return ""
 
 
-def _drop_agreeing_feedback(results, label="LLM"):
-    """Drop verdicts whose feedback is one sentence repeated across unrelated regions.
+def _drop_agreeing_feedback(results, ocr_regions, label="LLM"):
+    """Drop one note repeated over *most* of the page, on regions whose source text differs.
 
-    An in-JSON refusal often comes back as the same note on every region. That is
-    phrasing-independent, so it catches wordings no pattern lists -- but a page can legitimately
-    carry the same short note twice, which is what the length and count floors in
-    `agreeing_outputs` are for.
+    A blanket refusal comes back as the same sentence for every region. That signature is
+    phrasing-independent, so it catches wordings no pattern lists -- which is the whole point of
+    having it, since a note that *is* recognisable has already been dropped by `_verdict_refusal`.
+
+    Two guards keep it off legitimate work. The source texts must differ, so the same note on a
+    genuinely repeated line is kept. And the group must cover most of the verdicts returned: a
+    systematic observation about three bad lines is QA doing its job, whereas the same sentence on
+    nearly every region is the model declining the page wholesale. Requiring the note to look
+    refusal-flavoured was the obvious third guard and is deliberately absent -- the old lexical
+    screen only knows translation verbs, so it would never fire on a QA refusal and the check
+    would be dead code.
     """
+    actionable = [r for r in results if isinstance(r, dict) and r.get("qaStatus") in ("failed", "direct_fix")]
+    if len(actionable) < 3:
+        return results
+    source_by_id = {str(r.get("id")): (r.get("text") or "") for r in ocr_regions if r.get("id")}
     pairs = [
-        (r.get("regionId"), r.get("regionId"), (r.get("qaFeedback") or ""))
-        for r in results
-        if isinstance(r, dict) and r.get("qaStatus") in ("failed", "direct_fix")
+        (r.get("regionId"), source_by_id.get(str(r.get("regionId")), ""), (r.get("qaFeedback") or ""))
+        for r in actionable
     ]
-    suspicious = set(agreeing_outputs(pairs))
+    suspicious = set(agreeing_outputs(pairs, min_items=max(3, (len(actionable) * 2 + 2) // 3)))
     if not suspicious:
         return results
     logger.warning(
-        f"[QA] {len(suspicious)} {label} verdict(s) share one identical feedback string across "
-        "unrelated regions — the shape of an in-JSON refusal; dropping them rather than acting on them."
+        f"[QA] {len(suspicious)} of {len(actionable)} actionable {label} verdict(s) repeat one "
+        "identical feedback string across regions with different source text -- the shape of a "
+        "blanket in-JSON refusal; dropping them rather than acting on them."
     )
     return [r for r in results if r.get("regionId") not in suspicious]
 
@@ -552,7 +564,7 @@ def _sanitize_qa_results(results, ocr_regions, label="LLM"):
 
     # A `failed` verdict with no escalation gives the backend nothing to act on, so it falls back
     # to re-translating the same source text. Surface it; the schema now requires the object.
-    kept = _drop_agreeing_feedback(kept, label=label)
+    kept = _drop_agreeing_feedback(kept, ocr_regions, label=label)
 
     unactionable = [r["regionId"] for r in kept if r.get("qaStatus") == "failed" and not r.get("escalation")]
     if unactionable:
@@ -1056,6 +1068,11 @@ You MUST return a JSON object containing a "results" key with an array of object
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]
@@ -1136,6 +1153,11 @@ def _auto_pass_all(job_data):
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]
@@ -1318,6 +1340,11 @@ You MUST return a JSON object containing a "results" key with an array of object
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]
@@ -1605,6 +1632,11 @@ def _process_qa_vlm(job_data):
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]

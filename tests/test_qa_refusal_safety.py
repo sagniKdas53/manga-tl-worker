@@ -111,18 +111,17 @@ def test_an_illegibility_note_is_not_accepted_as_a_fix():
     assert _sanitize_qa_results([fix], REGIONS) == []
 
 
-def test_one_feedback_string_repeated_across_regions_is_dropped():
-    """The in-JSON refusal shape: the same sentence returned for every region. Phrasing-
-    independent, so it catches wordings no pattern lists."""
-    same = "This page cannot be reviewed as requested."
+def test_one_feedback_string_repeated_over_the_whole_page_is_dropped():
+    """The blanket in-JSON refusal shape: the same sentence returned for every region.
+    Phrasing-independent, so it catches wordings no pattern lists."""
+    same = "This page cannot be reviewed as requested by the policy."
     results = [
         _result("r1", "failed", qaFeedback=same, escalation={"ocrBad": False}),
         _result("r2", "failed", qaFeedback=same, escalation={"ocrBad": False}),
         _result("r3", "failed", qaFeedback=same, escalation={"ocrBad": False}),
-        _result("r4", "passed"),
+        _result("r4", "failed", qaFeedback=same, escalation={"ocrBad": False}),
     ]
-    kept = _sanitize_qa_results(results, REGIONS)
-    assert [r["regionId"] for r in kept] == ["r4"]
+    assert _sanitize_qa_results(results, REGIONS) == []
 
 
 def test_identical_short_feedback_is_not_treated_as_a_refusal():
@@ -134,3 +133,16 @@ def test_identical_short_feedback_is_not_treated_as_a_refusal():
     ]
     kept = _sanitize_qa_results(results, REGIONS)
     assert len(kept) == 3
+
+
+def test_a_systematic_note_on_a_minority_of_regions_is_kept():
+    """QA's actual job: the same observation about the two lines that share a problem."""
+    note = "The honorific is dropped here; it should be kept for consistency."
+    results = [
+        _result("r1", "failed", qaFeedback=note, escalation={"ocrBad": False}),
+        _result("r2", "failed", qaFeedback=note, escalation={"ocrBad": False}),
+        _result("r3", "passed"),
+        _result("r4", "passed"),
+    ]
+    kept = _sanitize_qa_results(results, REGIONS)
+    assert [r["regionId"] for r in kept] == ["r1", "r2", "r3", "r4"]

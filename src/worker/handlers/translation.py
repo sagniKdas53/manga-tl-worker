@@ -13,10 +13,12 @@ from worker.config import (
     redis_client,
 )
 from worker.services.layout import chunk_regions_by_conversation
+from worker.services.refusal import refusal_counts
 from worker.services.region_policy import select_region_action
 from worker.services.translation import (
     TRANSLATION_JSON_SCHEMA,
     build_context_string,
+    classify_translation,
     is_valid_translation,
     parse_and_validate_batch,
     should_translate_region,
@@ -90,8 +92,16 @@ def process_translation(job_data):
     cleanup_skipped = []
     failure_reasons = {}
 
-    def note_failure(region_id, answer):
-        failure_reasons[region_id] = "rejected" if answer else "unavailable"
+    def note_failure(region_id, answer, reason=None):
+        """Why this region has no translation. The reason decides whether the job is re-queued.
+
+        Only "unavailable" -- nothing came back at all -- is worth another attempt; see the
+        AUDIT-B13 note below. A refusal must never be filed as "unavailable": that is what bought
+        a deterministic refusal three more RQ attempts, each running the whole ladder again. It
+        has to be said explicitly, because a refusal now arrives as *no answer* from
+        `try_cloud_ai`, so the answer being empty no longer means the provider was silent.
+        """
+        failure_reasons[region_id] = reason or ("rejected" if answer else "unavailable")
 
     for r in ocr_regions:
         if r.get("qaStatus") == "rejected":
@@ -217,6 +227,9 @@ def process_translation(job_data):
                         batch_mapping[rid] = trans
 
         failed_batch_regions = []
+        # Regions the model would not translate, and regions it said it could not read. Both are
+        # invalid translations, but they want different routing, so they are tracked apart.
+        unreadable_region_ids = set()
         # Validate output for each unmatched region
         for r in unmatched_regions:
             rid = r["id"]
@@ -227,6 +240,34 @@ def process_translation(job_data):
                 translated_text = translated.get("translatedText")
             elif isinstance(translated, str):
                 translated_text = translated
+
+            # A refusal inside a well-formed batch JSON is the shape this project actually gets:
+            # all eight refusals in the corpus were stored as item translations. Nothing
+            # structural can see them -- the envelope parses, the item has its id, the string is
+            # non-empty -- so the ladder above never fired and the same model was asked again by
+            # the retry pass and a third time per region. Classify the item itself.
+            verdict = classify_translation(translated_text) if translated_text else None
+            if verdict is not None and not verdict.usable:
+                note_failure(rid, translated_text, reason=verdict.outcome)
+                failed_batch_regions.append(r)
+                if verdict.unreadable:
+                    # The model read the source and could not decipher it. Another model reads
+                    # the same OCR text, so neither the retry pass nor the individual fallback
+                    # has anything new to offer; measured over the corpus, every one of these
+                    # sits on OCR output that is genuinely noise. Re-OCR or a person is the
+                    # remedy, and that is the operator's call.
+                    unreadable_region_ids.add(rid)
+                    logger.warning(
+                        f"{req_prefix}Region {rid} came back unreadable "
+                        f"(reason={verdict.reason}); not re-routing it to another model."
+                    )
+                else:
+                    refused_chunk_ids.add(rid)
+                    logger.warning(
+                        f"{req_prefix}Region {rid} was refused inside the batch response "
+                        f"(reason={verdict.reason}); skipping the retry pass on the same model."
+                    )
+                continue
 
             # Run sanity check
             if translated_text and is_valid_translation(r["text"], translated_text, request_id=request_id):
@@ -242,12 +283,16 @@ def process_translation(job_data):
         # that declined. Re-asking it was most of the cost of a refused page -- the same model was
         # asked once for the batch, once here, and once more per region.
         LOCAL_AI_MAX_BATCH_RETRIES = 1
-        retryable_regions = [r for r in failed_batch_regions if r["id"] not in refused_chunk_ids]
+        retryable_regions = [
+            r for r in failed_batch_regions if r["id"] not in refused_chunk_ids and r["id"] not in unreadable_region_ids
+        ]
         # Regions that skipped the retry pass are unresolved from the start, not resolved. Keeping
         # this outside the retry block is what lets a page whose every chunk refused still reach
         # the individual fallback below -- the rung most likely to answer, since it asks about one
         # region at a time.
-        still_failed_regions = [r for r in failed_batch_regions if r["id"] in refused_chunk_ids]
+        still_failed_regions = [
+            r for r in failed_batch_regions if r["id"] in refused_chunk_ids and r["id"] not in unreadable_region_ids
+        ]
         if len(retryable_regions) < len(failed_batch_regions):
             logger.info(
                 f"{req_prefix}Skipping the retry pass for "
@@ -356,7 +401,10 @@ def process_translation(job_data):
                     }
                 else:
                     logger.warning(f"{req_prefix}Giving up on '{text}' after 3 attempts.")
-                    note_failure(rid, translated)
+                    # Keep the reason the earlier pass established. A refused region reaches here
+                    # with nothing to show, and filing that as "unavailable" would re-queue the
+                    # whole job -- the exact cost this routing exists to remove.
+                    note_failure(rid, translated, reason=failure_reasons.get(rid))
                     resolved_translations[rid] = None
 
     # Resolve which model actually served this job. TL_CONFIG is the process-wide default
@@ -470,6 +518,11 @@ def process_translation(job_data):
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]

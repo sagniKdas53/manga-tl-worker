@@ -41,7 +41,9 @@ spelled only U+0027 -- which is the whole reason they were stored and typeset.
 The stored text is never normalised; U+2019 is correct typography.
 """
 
+import contextvars
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass
 
@@ -293,20 +295,39 @@ def lexical_suspicion(text):
 # look like a flaky provider and bought itself three RQ re-queues. Counting the outcomes per
 # model is also the only way to answer the question the manual redo variants exist to settle:
 # whether a given model refuses a given page whatever the prompt carries.
+#
+# Scoped per job with a ContextVar, the same way utils.rate_limit scopes its cost rows and for
+# the same reasons: a module-level dict would pool every job in the process together, and the
+# chunked stages append from ThreadPoolExecutor threads. Those call sites submit through
+# contextvars.copy_context().run, so a worker thread sees the same dict object as the job that
+# owns it. The lock guards the read-modify-write, which a plain dict does not make atomic.
 
-_REFUSAL_COUNTS = {}
+_refusal_counts: contextvars.ContextVar[dict | None] = contextvars.ContextVar("refusal_counts", default=None)
+_REFUSAL_LOCK = threading.Lock()
+
+
+def _current_refusal_counts() -> dict:
+    counts = _refusal_counts.get()
+    if counts is None:
+        counts = {}
+        _refusal_counts.set(counts)
+    return counts
 
 
 def record_refusal_outcome(provider, model, verdict, *, stage=""):
     """Tally one non-OK outcome against the model that produced it."""
     if verdict is None or verdict.usable:
         return
-    key = (provider or "", model or "", verdict.outcome, verdict.reason or "", stage or "")
-    _REFUSAL_COUNTS[key] = _REFUSAL_COUNTS.get(key, 0) + 1
+    key = (provider or "", str(model or ""), verdict.outcome, verdict.reason or "", stage or "")
+    with _REFUSAL_LOCK:
+        counts = _current_refusal_counts()
+        counts[key] = counts.get(key, 0) + 1
 
 
 def refusal_counts():
-    """The tallies as a list of plain dicts, for the job's cost/accounting payload."""
+    """The tallies as a list of plain dicts, for a job's accounting payload."""
+    with _REFUSAL_LOCK:
+        items = sorted(_current_refusal_counts().items())
     return [
         {
             "provider": provider,
@@ -316,10 +337,10 @@ def refusal_counts():
             "stage": stage,
             "count": count,
         }
-        for (provider, model, outcome, reason, stage), count in sorted(_REFUSAL_COUNTS.items())
+        for (provider, model, outcome, reason, stage), count in items
     ]
 
 
 def reset_refusal_counts():
-    """Called at the start of a job; the tallies are per-job, like the cost rows."""
-    _REFUSAL_COUNTS.clear()
+    """Bind a fresh tally to the current context. Called where a job begins."""
+    _refusal_counts.set({})
