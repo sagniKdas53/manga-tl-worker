@@ -41,10 +41,14 @@ def test_on_it_swaps_the_schema_and_appends_the_instructions(monkeypatch):
     assert "NEVER write a refusal" in prompt
 
 
-def test_the_refusal_schema_differs_from_the_plain_one_only_by_the_two_keys():
+def test_the_refusal_schema_differs_from_the_plain_one_only_by_the_refusal_keys():
     plain = TRANSLATION_JSON_SCHEMA["properties"]["translations"]["items"]
     withch = TRANSLATION_REFUSAL_JSON_SCHEMA["properties"]["translations"]["items"]
-    assert set(withch["properties"]) - set(plain["properties"]) == {"refused", "refusalReason"}
+    assert set(withch["properties"]) - set(plain["properties"]) == {
+        "refused",
+        "refusalReason",
+        "reason",
+    }
     assert withch["required"] == plain["required"], "neither new key may become required"
     # A deepcopy, so editing one must not reach the other.
     assert "refused" not in plain["properties"]
@@ -198,3 +202,30 @@ def test_both_batch_call_sites_ask_for_the_schema_in_force():
     assert src.count("translation_schema(),") == 2, (
         "both the batch call and the retry call must ask for the schema in force"
     )
+
+
+def test_a_bare_reason_key_is_read_too():
+    """`reason` is the obvious thing for a model to write, and the spelling that was asked for."""
+    out = validate_translation_response(
+        {"translations": [{"id": "r1", "translation": "", "refused": True, "reason": "too crude"}]}
+    )
+    assert out is not None
+    assert out["r1"]["refusalReason"] == "too crude"
+
+
+def test_refusalReason_wins_when_both_are_present():
+    out = validate_translation_response(
+        {
+            "translations": [
+                {
+                    "id": "r1",
+                    "translation": "",
+                    "refused": True,
+                    "refusalReason": "the explicit one",
+                    "reason": "the alias",
+                }
+            ]
+        }
+    )
+    assert out is not None
+    assert out["r1"]["refusalReason"] == "the explicit one"

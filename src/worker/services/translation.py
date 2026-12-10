@@ -87,6 +87,10 @@ TRANSLATION_REFUSAL_JSON_SCHEMA["properties"]["translations"]["items"]["properti
             "type": "string",
             "description": "If refused, your own short reason. Plain words, no policy citation.",
         },
+        "reason": {
+            "type": "string",
+            "description": "Alias of refusalReason; either is read.",
+        },
     }
 )
 
@@ -439,7 +443,11 @@ def validate_translation_response(parsed_json):
         # have bought three more attempts at the entire page.
         refused = item.get("refused")
         refused = refused if isinstance(refused, bool) else str(refused).strip().lower() == "true"
+        # `refusalReason` is what the schema asks for; a bare `reason` is accepted too, because
+        # it is the obvious thing for a model to write and costs nothing to read.
         reason = item.get("refusalReason")
+        if not isinstance(reason, str) or not reason.strip():
+            reason = item.get("reason")
         reason = reason.strip() if isinstance(reason, str) else ""
         text = translation.strip() if isinstance(translation, str) else ""
         if not text and not refused:
