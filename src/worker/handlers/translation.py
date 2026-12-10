@@ -21,7 +21,6 @@ from worker.services.translation import (
     classify_translation,
     is_valid_translation,
     parse_and_validate_batch,
-    refusal_channel,
     should_translate_region,
     translate_batch_llm,
     translate_text,
@@ -93,6 +92,9 @@ def process_translation(job_data):
     policy_skipped = {}
     cleanup_skipped = []
     failure_reasons = {}
+    # The job's own `refusalFields` setting, read when it was queued. Absent (an older backend)
+    # means off, which is also the default.
+    refusal_fields = bool(job_data.get("refusalFields"))
     # Why a region has no translation, in words meant for a person: the model's own reason when it
     # declared one, otherwise the classifier's. Reported to the backend so the Reader can say the
     # model declined rather than leaving the user to guess at the app or the provider.
@@ -217,7 +219,7 @@ def process_translation(job_data):
                 batch_res = translate_batch_llm(
                     chunk,
                     context_str,
-                    translation_schema(),
+                    translation_schema(refusal_fields),
                     request_id=request_id,
                     source_lang=source_lang,
                     target_lang=target_lang,
@@ -268,7 +270,7 @@ def process_translation(job_data):
             # structural can see them -- the envelope parses, the item has its id, the string is
             # non-empty -- so the ladder above never fired and the same model was asked again by
             # the retry pass and a third time per region. Classify the item itself.
-            # A declared refusal (TL_STRUCTURED_REFUSAL) outranks every shape rule: the model said
+            # A declared refusal (the refusalFields setting) outranks every shape rule: the model said
             # so itself, and it came with its own reason, which no amount of shape-matching can
             # supply. Read before the `translated_text` gate below, because a refusing item
             # carries an empty translation -- left to that gate it would reach `note_failure`
@@ -383,7 +385,7 @@ def process_translation(job_data):
                     retry_res = translate_batch_llm(
                         r_chunk,
                         context_str,
-                        translation_schema(),
+                        translation_schema(refusal_fields),
                         request_id=request_id,
                         source_lang=source_lang,
                         target_lang=target_lang,
@@ -621,7 +623,7 @@ def process_translation(job_data):
     primary_provider = job_data.get("tlProvider") or TL_CONFIG.provider
     primary_model = job_data.get("tlModel") or resolved_model
     callback_payload["refusalAb"] = {
-        "channel": refusal_channel(),
+        "channel": "on" if refusal_fields else "off",
         "tlProvider": primary_provider,
         "tlModel": primary_model,
         "useFallbackModels": bool(job_data.get("useFallbackModels", True)),

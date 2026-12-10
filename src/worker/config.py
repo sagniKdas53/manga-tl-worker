@@ -276,55 +276,11 @@ ENABLE_QA_AUDIT_CACHE = os.environ.get("ENABLE_QA_AUDIT_CACHE", "false").lower()
 QA_AUDIT_CACHE_DIR = os.environ.get("QA_AUDIT_CACHE_DIR", "/app/data/qa_audit")
 
 
-# Ask the model to declare a refusal in the response instead of writing one into the
-# translation.
-#
-# An experiment, and off by default. Today a refusal has to be recognised from the shape of the
-# text, because the model puts its decline where the translation belongs -- all eight refusals in
-# the corpus were stored and typeset as if they were translations. A declared `refused` flag with
-# the model's own `refusalReason` would be unambiguous, and it would tell the user *why* the model
-# says it declined, which no amount of shape-matching can.
-#
-# The risk is the opposite one: handing a model an explicit refusal channel can invite it to use
-# the channel. A model that would have translated a page may decline it once declining is one
-# field away. Structured and prose refusals are counted under separate reasons so a measured
-# before/after answers that, rather than a guess. Shape-matching stays on either way: a model
-# that ignores the flag and writes prose is still caught.
-#
-# Three settings, so the channel can be A/B tested on the hosts that refuse most:
-#   off       no refusal fields; refusals are found from the text alone
-#   optional  the fields may be sent ("true" means this, as it did when this was on/off)
-#   required  every region carries both fields, false and "" when it was translated
-# Strict hosts cannot express "optional": their format makes every key required, so there
-# `optional` behaves as `required`. Compare `off` with `required`.
-def _refusal_channel(raw: str) -> str:
-    value = raw.strip().lower()
-    if value == "required":
-        return "required"
-    if value in ("optional", "true", "1", "yes", "on"):
-        return "optional"
-    return "off"
+# The refusal fields (`refusalFields`) and vision-QA crops (`qaVisionCrops`, `qaSkipUncroppable`)
+# are global settings in the Settings dialog, not environment variables: the backend puts their
+# values on each job when it is queued, so switching one needs no restart and a job in flight keeps
+# the value it was queued with. Absent from a job -- one queued by an older backend -- means off.
 
-
-TL_REFUSAL_CHANNEL = _refusal_channel(os.environ.get("TL_STRUCTURED_REFUSAL", "off"))
-
-# Send vision QA a sheet of per-region crop pairs instead of the whole page beside the whole
-# render.
-#
-# Both hybrid and VLM mode build one image: the full original page and the full rendered page
-# pasted side by side, JPEG q85, with no crop and no downscale. It is the only place in the
-# pipeline that transmits a complete page -- every OCR path sends region crops -- and it is the
-# transmission a model is most likely to decline, because the whole plate is in frame including
-# everything the regions are not. A model that refuses the sheet has refused far less of the page.
-#
-# Off by default until the refusal rates are measured side by side; a crop sheet is a different
-# picture, and whether it judges typesetting as well as the full page is a separate question from
-# whether it is refused less often.
-QA_VLM_TILED = os.environ.get("QA_VLM_TILED", "false").lower() in (
-    "true",
-    "1",
-    "yes",
-)
 # Pixels of artwork kept around each region's box, so the model can see whether text collides
 # with its surroundings rather than only what is inside the box.
 QA_VLM_TILE_MARGIN = int(os.environ.get("QA_VLM_TILE_MARGIN", "24"))

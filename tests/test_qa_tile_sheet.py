@@ -116,7 +116,6 @@ def test_rows_are_labelled_with_the_number_the_verdicts_come_back_under(monkeypa
     """
     import worker.handlers.qa as qa
 
-    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
     original = Image.new("RGB", PAGE, (255, 255, 255))
     rendered = Image.new("RGB", PAGE, (255, 255, 255))
 
@@ -129,28 +128,29 @@ def test_rows_are_labelled_with_the_number_the_verdicts_come_back_under(monkeypa
         return sheet, labels
 
     monkeypatch.setattr(qa, "_tile_sheet", spy)
-    encoded, tiled = qa._maybe_tile(original, rendered, _regions(), [], _labels(), "page-bytes")
+    encoded, tiled, _skipped = qa._maybe_tile(original, rendered, _regions(), [], _labels(), "page-bytes", crops=True)
 
     assert tiled is True
     assert encoded != "page-bytes"
     assert captured["labels"] == ["1", "2"], "a row labelled '?' cannot be matched to a verdict"
 
 
-def test_the_flag_off_leaves_the_page_bytes_untouched():
+def test_crops_off_leaves_the_page_bytes_untouched():
     import worker.handlers.qa as qa
 
     original = Image.new("RGB", PAGE, (255, 255, 255))
-    encoded, tiled = qa._maybe_tile(original, original, _regions(), [], _labels(), "page-bytes")
-    assert (encoded, tiled) == ("page-bytes", False)
+    encoded, tiled, skipped = qa._maybe_tile(original, original, _regions(), [], _labels(), "page-bytes")
+    assert (encoded, tiled, skipped) == ("page-bytes", False, [])
 
 
 def test_no_usable_box_falls_back_to_the_page_rather_than_sending_nothing(monkeypatch):
     import worker.handlers.qa as qa
 
-    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
     original = Image.new("RGB", PAGE, (255, 255, 255))
-    encoded, tiled = qa._maybe_tile(original, original, [{"id": "r1"}], [], _labels(), "page-bytes")
-    assert (encoded, tiled) == ("page-bytes", False)
+    encoded, tiled, _skipped = qa._maybe_tile(
+        original, original, [{"id": "r1"}], [], _labels(), "page-bytes", crops=True
+    )
+    assert (encoded, tiled, _skipped) == ("page-bytes", False, [])
 
 
 def test_a_reversed_label_map_falls_back_to_the_page_instead_of_anonymous_crops(monkeypatch):
@@ -162,12 +162,13 @@ def test_a_reversed_label_map_falls_back_to_the_page_instead_of_anonymous_crops(
     """
     import worker.handlers.qa as qa
 
-    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
     original = Image.new("RGB", PAGE, (255, 255, 255))
     reversed_map = {label: uuid for uuid, label in _labels().items()}
 
-    encoded, tiled = qa._maybe_tile(original, original, _regions(), [], reversed_map, "page-bytes")
-    assert (encoded, tiled) == ("page-bytes", False)
+    encoded, tiled, _skipped = qa._maybe_tile(
+        original, original, _regions(), [], reversed_map, "page-bytes", crops=True
+    )
+    assert (encoded, tiled, _skipped) == ("page-bytes", False, [])
 
 
 def test_one_labelled_region_among_unlabelled_ones_sends_only_that_row():
@@ -196,7 +197,6 @@ def test_the_sheet_carries_the_uncertain_regions_too():
 def test_maybe_tile_merges_both_lists(monkeypatch):
     import worker.handlers.qa as qa
 
-    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
     original = Image.new("RGB", PAGE, (255, 255, 255))
     labels = {**_labels(), "u1": "3"}
 
@@ -208,7 +208,9 @@ def test_maybe_tile_merges_both_lists(monkeypatch):
         return real(orig, rend, regions, label_map, margin)
 
     monkeypatch.setattr(qa, "_tile_sheet", spy)
-    encoded, tiled = qa._maybe_tile(original, original, _regions(), [UNCERTAIN], labels, "page-bytes")
+    encoded, tiled, _skipped = qa._maybe_tile(
+        original, original, _regions(), [UNCERTAIN], labels, "page-bytes", crops=True
+    )
 
     assert tiled is True
     assert encoded != "page-bytes"
@@ -219,7 +221,6 @@ def test_a_region_in_both_lists_is_tiled_once(monkeypatch):
     """They are disjoint by construction today; the merge must not rely on that staying true."""
     import worker.handlers.qa as qa
 
-    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
     original = Image.new("RGB", PAGE, (255, 255, 255))
     regions = _regions()
 
@@ -231,7 +232,7 @@ def test_a_region_in_both_lists_is_tiled_once(monkeypatch):
         return real(orig, rend, rs, label_map, margin)
 
     monkeypatch.setattr(qa, "_tile_sheet", spy)
-    qa._maybe_tile(original, original, regions, [regions[0]], _labels(), "page-bytes")
+    qa._maybe_tile(original, original, regions, [regions[0]], _labels(), "page-bytes", crops=True)
     assert seen["ids"] == ["r1", "r2"]
 
 
@@ -241,22 +242,24 @@ def test_one_region_it_cannot_show_sends_the_page_instead(monkeypatch):
     verdict stays hidden anyway. So the sheet is not used at all."""
     import worker.handlers.qa as qa
 
-    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
     original = Image.new("RGB", PAGE, (255, 255, 255))
     unusable = {"id": "u2", "bboxX": 0, "bboxY": 0, "bboxW": 0, "bboxH": 0}
     labels = {**_labels(), "u2": "3"}
 
-    encoded, tiled = qa._maybe_tile(original, original, _regions(), [unusable], labels, "page-bytes")
-    assert (encoded, tiled) == ("page-bytes", False)
+    encoded, tiled, _skipped = qa._maybe_tile(
+        original, original, _regions(), [unusable], labels, "page-bytes", crops=True
+    )
+    assert (encoded, tiled, _skipped) == ("page-bytes", False, [])
 
 
 def test_an_unlabelled_asked_about_region_also_sends_the_page(monkeypatch):
     import worker.handlers.qa as qa
 
-    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
     original = Image.new("RGB", PAGE, (255, 255, 255))
-    encoded, tiled = qa._maybe_tile(original, original, _regions(), [UNCERTAIN], _labels(), "page-bytes")
-    assert (encoded, tiled) == ("page-bytes", False)
+    encoded, tiled, _skipped = qa._maybe_tile(
+        original, original, _regions(), [UNCERTAIN], _labels(), "page-bytes", crops=True
+    )
+    assert (encoded, tiled, _skipped) == ("page-bytes", False, [])
 
 
 def test_the_tiled_prompt_does_not_claim_the_sheet_shows_only_what_it_asks_about():
@@ -326,3 +329,79 @@ def test_page_shown_is_one_when_the_crops_cover_everything():
     whole = [{"id": "a", "bboxX": 0, "bboxY": 0, "bboxW": 100, "bboxH": 100}]
     assert qa._page_shown(original, whole, 0) == 1.0
     assert qa._page_shown(original, [], 0) == 0.0
+
+
+# With `qaSkipUncroppable` on, a region the sheet cannot show is left out of vision QA instead of
+# sending the whole page, and reported so the backend can flag it for a person.
+
+
+def test_crop_box_names_each_way_a_region_cannot_be_cropped():
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    labels = {"a": "1", "b": "2", "c": "3", "d": "4", "e": "5"}
+    cases = {
+        "its box is missing or not a number": {"id": "a", "bboxX": None, "bboxY": 0, "bboxW": 10, "bboxH": 10},
+        "its box has no area": {"id": "b", "bboxX": 10, "bboxY": 10, "bboxW": 0, "bboxH": 10},
+        "its box lies outside the page": {"id": "c", "bboxX": 5000, "bboxY": 5000, "bboxW": 10, "bboxH": 10},
+        "it has no region number to answer under": {"id": "z", "bboxX": 10, "bboxY": 10, "bboxW": 10, "bboxH": 10},
+    }
+    for reason, region in cases.items():
+        cropped, got = qa._crop_box(region, original, labels, 8)
+        assert cropped is None
+        assert got == reason
+    cropped, reason = qa._crop_box({"id": "e", "bboxX": 10, "bboxY": 10, "bboxW": 10, "bboxH": 10}, original, labels, 8)
+    assert reason is None
+    assert cropped is not None and cropped[1] == "5"
+
+
+def test_skip_leaves_the_uncroppable_region_out_and_sends_the_rest():
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    unusable = {"id": "u2", "bboxX": 0, "bboxY": 0, "bboxW": 0, "bboxH": 0}
+    labels = {**_labels(), "u2": "3"}
+    encoded, tiled, skipped = qa._maybe_tile(
+        original, original, _regions(), [unusable], labels, "page-bytes", crops=True, skip_uncroppable=True
+    )
+    assert tiled is True
+    assert encoded not in (None, "page-bytes"), "the sheet of the other regions is sent"
+    assert skipped == [{"regionId": "u2", "reason": "its box has no area"}]
+
+
+def test_skip_with_nothing_croppable_sends_nothing():
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    encoded, tiled, skipped = qa._maybe_tile(
+        original, original, [{"id": "r1"}], [], _labels(), "page-bytes", crops=True, skip_uncroppable=True
+    )
+    assert (encoded, tiled) == (None, False), "no page and no sheet: there is nothing to judge"
+    assert [entry["regionId"] for entry in skipped] == ["r1"]
+
+
+def test_skip_has_no_effect_with_crops_off():
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    result = qa._maybe_tile(
+        original, original, [{"id": "r1"}], [], _labels(), "page-bytes", crops=False, skip_uncroppable=True
+    )
+    assert result == ("page-bytes", False, [])
+
+
+def test_skipped_regions_leave_every_list_downstream():
+    """A list that kept a skipped region would report it as a missing verdict, and the backend
+    would reject the whole page."""
+    import worker.handlers.qa as qa
+
+    regions = _regions()
+    skipped = [{"regionId": "r2", "reason": "its box has no area"}]
+    targets, uncertain = qa._without_skipped(regions, [UNCERTAIN], skipped)
+    assert [r["id"] for r in targets] == ["r1"]
+    assert [r["id"] for r in uncertain] == ["u1"]
+    accounting = qa._qa_accounting({}, [], targets, judged=False, skipped=skipped)
+    assert accounting["qaTargetIds"] == ["r1"]
+    assert accounting["qaSkipped"] == skipped
+    assert accounting["qaResponseIntegrity"]["errors"] == ["missing verdict for r1"]
+    assert "qaSkipped" not in qa._qa_accounting({}, [], targets, judged=False)

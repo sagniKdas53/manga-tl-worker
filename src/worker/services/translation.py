@@ -10,7 +10,6 @@ import requests
 
 from worker.config import (
     JUNK_REGION_MIN_CONFIDENCE,
-    TL_REFUSAL_CHANNEL,
     TYPESET_SFX,
     log_payload,
     logger,
@@ -70,35 +69,16 @@ TRANSLATION_JSON_SCHEMA = {
     "required": ["translations"],
 }
 
-# The same schema with a declared refusal channel, used when TL_REFUSAL_CHANNEL is "optional".
+# The same schema with the refusal fields, used when the `refusalFields` setting is on.
 #
-# Built by copy rather than written out again so the two cannot drift: the only difference is
-# meant to be these two keys. Both are optional, like the four descriptive keys already here --
-# `strict` is sent to the provider, but a schema whose `required` lists only id and translation
-# is what ships today and is accepted, so this adds nothing new to that risk.
+# Both fields are required, not optional. The setting is the lever that turns the path off, so
+# there is nothing gained by leaving the model room to omit them -- and strict hosts cannot say
+# "optional" anyway. Built by copy so the two schemas cannot drift: these two keys are the only
+# difference. No `reason` alias here (the parser still reads one): a second required reason
+# field would cost tokens on every line for nothing.
 TRANSLATION_REFUSAL_JSON_SCHEMA = copy.deepcopy(TRANSLATION_JSON_SCHEMA)
-TRANSLATION_REFUSAL_JSON_SCHEMA["properties"]["translations"]["items"]["properties"].update(
-    {
-        "refused": {
-            "type": "boolean",
-            "description": "True only if you are declining to translate this region.",
-        },
-        "refusalReason": {
-            "type": "string",
-            "description": "If refused, your own short reason. Plain words, no policy citation.",
-        },
-        "reason": {
-            "type": "string",
-            "description": "Alias of refusalReason; either is read.",
-        },
-    }
-)
-
-# The "required" arm: both fields on every region. No `reason` alias here -- a second required
-# reason field would cost tokens on every line for nothing.
-TRANSLATION_REFUSAL_REQUIRED_JSON_SCHEMA = copy.deepcopy(TRANSLATION_JSON_SCHEMA)
-_REQUIRED_ITEM = TRANSLATION_REFUSAL_REQUIRED_JSON_SCHEMA["properties"]["translations"]["items"]
-_REQUIRED_ITEM["properties"].update(
+_REFUSAL_ITEM = TRANSLATION_REFUSAL_JSON_SCHEMA["properties"]["translations"]["items"]
+_REFUSAL_ITEM["properties"].update(
     {
         "refused": {
             "type": "boolean",
@@ -110,7 +90,7 @@ _REQUIRED_ITEM["properties"].update(
         },
     }
 )
-_REQUIRED_ITEM["required"] = [*_REQUIRED_ITEM["required"], "refused", "refusalReason"]
+_REFUSAL_ITEM["required"] = [*_REFUSAL_ITEM["required"], "refused", "refusalReason"]
 
 # Appended to the batch system prompt when the refusal channel is on.
 #
@@ -129,8 +109,8 @@ Declining a region:
   typeset onto the page as if it were the translation.
 - Refusing one region does not affect the others. Translate the rest normally."""
 
-# The "required" arm puts both fields on every region, so the model has to be told what to write
-# when it translated -- otherwise a required `refused` reads as a question asked about every line.
+# Both fields are on every region, so the model has to be told what to write when it translated
+# -- otherwise a required `refused` reads as a question asked about every line.
 REQUIRED_REFUSAL_FIELDS_PROMPT = """- Every region carries "refused" and "refusalReason". For each region you translate, which
   should be nearly all of them, write "refused": false and "refusalReason": ""."""
 
@@ -405,27 +385,25 @@ def _score_or_default(value, default=1.0):
         return default
 
 
-def refusal_channel():
-    """The refusal-channel arm in force: "off", "optional" or "required"."""
-    return TL_REFUSAL_CHANNEL
+def asks_for_refusals(response_schema):
+    """Whether a batch schema carries the refusal fields. The prompt follows the schema, so the
+    two can never disagree: a schema that requires `refused` always comes with the instructions
+    for it, and one that does not never mentions it."""
+    try:
+        return "refused" in response_schema["properties"]["translations"]["items"]["properties"]
+    except (KeyError, TypeError):
+        return False
 
 
-def translation_schema():
-    """The batch schema in force. One place decides, so the two batch call sites cannot disagree."""
-    if TL_REFUSAL_CHANNEL == "required":
-        return TRANSLATION_REFUSAL_REQUIRED_JSON_SCHEMA
-    if TL_REFUSAL_CHANNEL == "optional":
-        return TRANSLATION_REFUSAL_JSON_SCHEMA
-    return TRANSLATION_JSON_SCHEMA
+def translation_schema(refusal_fields=False):
+    """The batch schema for a job. `refusal_fields` is the job's own `refusalFields` setting, read
+    when it was queued, so one place decides and the two batch call sites cannot disagree."""
+    return TRANSLATION_REFUSAL_JSON_SCHEMA if refusal_fields else TRANSLATION_JSON_SCHEMA
 
 
-def json_system_prompt():
-    """The batch system prompt in force, with the refusal instructions when the channel is on.
-
-    Read at call time, not import time, so flipping the flag needs no code change -- and so a
-    test can turn it on without rebuilding the module.
-    """
-    if TL_REFUSAL_CHANNEL == "required":
+def json_system_prompt(response_schema=None):
+    """The batch system prompt for this schema, with the refusal instructions when it asks for them."""
+    if asks_for_refusals(response_schema):
         return (
             MANGA_TRANSLATION_JSON_SYSTEM_PROMPT
             + "\n"
@@ -433,8 +411,6 @@ def json_system_prompt():
             + "\n"
             + REQUIRED_REFUSAL_FIELDS_PROMPT
         )
-    if TL_REFUSAL_CHANNEL == "optional":
-        return MANGA_TRANSLATION_JSON_SYSTEM_PROMPT + "\n" + STRUCTURED_REFUSAL_PROMPT
     return MANGA_TRANSLATION_JSON_SYSTEM_PROMPT
 
 
@@ -470,7 +446,7 @@ def validate_translation_response(parsed_json):
         translation = item.get("translation")
         if not rid or not isinstance(rid, str):
             continue
-        # A declared refusal, when TL_STRUCTURED_REFUSAL is on. It has to survive two things this
+        # A declared refusal, when the refusalFields setting is on. It has to survive two things this
         # function used to do to it.
         #
         # First, the dict below is built fresh from named keys, so anything not named here is
@@ -629,7 +605,7 @@ def try_cloud_ai(
         request_id=request_id or "",
         routing_strategy=routing_strategy,
     )
-    system_prompt = json_system_prompt() if response_schema else None
+    system_prompt = json_system_prompt(response_schema) if response_schema else None
     messages = [{"role": "user", "content": prompt}]
     result = client.complete(messages, system_prompt=system_prompt, response_schema=response_schema)
     if not result:
@@ -702,7 +678,7 @@ def try_cloud_ai_vision(
             }
         ]
 
-    sys_prompt = system_prompt or (json_system_prompt() if response_schema else None)
+    sys_prompt = system_prompt or (json_system_prompt(response_schema) if response_schema else None)
     result = client.complete(messages, system_prompt=sys_prompt, response_schema=response_schema)
     return result.content if result else None
 
@@ -804,7 +780,7 @@ def try_local_ai(prompt, text, response_schema=None, request_id=None):
     elif "host.docker.internal" in local_endpoint:
         endpoints_to_try.append(local_endpoint.replace("host.docker.internal", "localhost"))
 
-    default_system_pr = json_system_prompt() if response_schema else MANGA_TRANSLATION_SYSTEM_PROMPT
+    default_system_pr = json_system_prompt(response_schema) if response_schema else MANGA_TRANSLATION_SYSTEM_PROMPT
     system_pr = prompt or default_system_pr
 
     payload = {

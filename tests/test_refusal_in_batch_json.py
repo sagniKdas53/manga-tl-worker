@@ -137,26 +137,20 @@ def test_every_run_reports_its_refusal_ab_record(pipeline):
     assert record["refusals"] == []
 
 
-def test_a_refused_run_records_the_refusal_and_its_outcome(pipeline, monkeypatch):
-    import worker.services.translation as tl
-
-    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "required")
+def test_a_refused_run_records_the_refusal_and_its_outcome(pipeline):
     cloud, post = pipeline
     cloud.return_value = _batch("[Translation omitted: explicit content.]")
-    process_translation(dict(JOB))
+    process_translation({**JOB, "refusalFields": True})
     record = post.call_args[1]["json"]["refusalAb"]
-    assert record["channel"] == "required"
+    assert record["channel"] == "on"
     assert record["outcomes"]["refused"] == 1
     assert record["outcomes"]["translated"] == 0
     assert record["refusals"], "the refusal itself is counted, by model"
     assert all(r["outcome"] == "refused" for r in record["refusals"])
 
 
-def test_a_declared_refusal_is_counted_apart_from_a_prose_one(pipeline, monkeypatch):
+def test_a_declared_refusal_is_counted_apart_from_a_prose_one(pipeline):
     """The A/B question is whether the model uses the field or still writes prose."""
-    import worker.services.translation as tl
-
-    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "required")
     cloud, post = pipeline
     cloud.return_value = json.dumps(
         {"translations": [{"id": "region-uuid-1", "translation": "", "refused": True, "refusalReason": "not this one"}]}
@@ -166,3 +160,15 @@ def test_a_declared_refusal_is_counted_apart_from_a_prose_one(pipeline, monkeypa
     reasons = {r["reason"] for r in payload["refusalAb"]["refusals"]}
     assert "declared_refusal" in reasons
     assert payload["refusalAb"]["outcomes"]["refused"] == 1
+
+
+def test_the_job_setting_decides_the_schema_sent(pipeline):
+    """`refusalFields` arrives on the job; the schema sent to the model follows it, per job."""
+    from worker.services.translation import TRANSLATION_JSON_SCHEMA, TRANSLATION_REFUSAL_JSON_SCHEMA
+
+    cloud, _post = pipeline
+    cloud.return_value = _batch("Hello")
+    process_translation(dict(JOB))
+    assert cloud.call_args[0][4] is TRANSLATION_JSON_SCHEMA, "absent means off"
+    process_translation({**JOB, "refusalFields": True})
+    assert cloud.call_args[0][4] is TRANSLATION_REFUSAL_JSON_SCHEMA

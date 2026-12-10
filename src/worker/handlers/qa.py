@@ -19,7 +19,6 @@ from worker.config import (
     QA_MODE,
     QA_VLM_FALLBACK_MODELS,
     QA_VLM_TILE_MARGIN,
-    QA_VLM_TILED,
     backend_headers,
     is_usable_model,
     log_payload,
@@ -433,7 +432,7 @@ def _judged_artifact(job_data, artifact=None, render_result=None):
     }
 
 
-def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_result=None):
+def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_result=None, skipped=None):
     """Fields the backend needs to tell a complete verdict set from a truncated or stale one.
 
     The backend, not this worker, decides whether QA passed: it compares the verdicts against
@@ -444,6 +443,10 @@ def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_res
         "qaTargetIds": sorted(str(region["id"]) for region in qa_regions if region.get("id")),
         "qaResponseIntegrity": _qa_response_integrity(raw_results, qa_regions),
     }
+    if skipped:
+        # Regions deliberately left out of vision QA (`qaSkipUncroppable`). The backend counts them
+        # as accounted for and flags each for a person, instead of treating them as a gap.
+        accounting["qaSkipped"] = skipped
     if judged:
         accounting["judgedArtifact"] = _judged_artifact(job_data, render_result=render_result)
     return accounting
@@ -1000,10 +1003,20 @@ You MUST return a JSON object containing a "results" key with an array of object
     label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
 
     # Optionally judge a sheet of per-region crop pairs rather than the two whole pages.
-    combined_base64, tiled_sheet_sent = _maybe_tile(
-        img1, img2, qa_regions, uncertain_regions, label_by_uuid, combined_base64
+    combined_base64, tiled_sheet_sent, skipped = _maybe_tile(
+        img1,
+        img2,
+        qa_regions,
+        uncertain_regions,
+        label_by_uuid,
+        combined_base64,
+        crops=bool(job_data.get("qaVisionCrops")),
+        skip_uncroppable=bool(job_data.get("qaSkipUncroppable")),
     )
+    qa_regions, uncertain_regions = _without_skipped(qa_regions, uncertain_regions, skipped)
     prompt_vlm = _vlm_qa_prompt(qa_regions, uncertain_regions, label_by_uuid, tiled=tiled_sheet_sent)
+    # Every region skipped leaves nothing to send: no model is asked about an empty request.
+    anything_to_ask = combined_base64 is not None and bool(qa_regions or uncertain_regions)
 
     vlm_api_key = QA_CONFIG.resolve_key(provider)
     routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
@@ -1026,7 +1039,7 @@ You MUST return a JSON object containing a "results" key with an array of object
 
     # The same ladder the VLM-only mode walks (_qa_vlm_model_chain), which hybrid could not
     # reach: its fallback was a single "global default if it differs", gated on a falsy response.
-    if provider:
+    if provider and anything_to_ask:
         qa_response_vlm, _vlm_model_used = _walk_qa_chain(
             _qa_vlm_model_chain(job_data, provider),
             lambda model: attempt_vlm(provider, model),
@@ -1036,7 +1049,7 @@ You MUST return a JSON object containing a "results" key with an array of object
 
     local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
 
-    if not qa_response_vlm and local_vlm_model and (is_explicit_local or not disable_local):
+    if anything_to_ask and not qa_response_vlm and local_vlm_model and (is_explicit_local or not disable_local):
         # Local calls run without the deadline: see ask() in _process_qa_vlm.
         qa_response_vlm = try_local_vlm_vision(local_vlm_model, prompt_vlm, combined_base64, QA_VLM_JSON_SCHEMA)
 
@@ -1053,7 +1066,7 @@ You MUST return a JSON object containing a "results" key with an array of object
             if check.get("regionId") in uncertain_ids and check.get("kind") in UNCERTAIN_KINDS
         ]
 
-    accounting = _qa_accounting(job_data, results_vlm, qa_regions, render_result=render_result)
+    accounting = _qa_accounting(job_data, results_vlm, qa_regions, render_result=render_result, skipped=skipped)
     results_vlm = _sanitize_qa_results(results_vlm, qa_regions, label="VLM")
 
     if not results_vlm:
@@ -1406,6 +1419,22 @@ def _page_shown(original, regions, margin):
     return (mask.histogram()[255] / total) if total else 0.0
 
 
+def _without_skipped(qa_regions, uncertain_regions, skipped):
+    """Both region lists without the regions left out of vision QA.
+
+    Everything downstream -- the prompt, each model rung, the integrity report, the verdict list
+    and ``qaTargetIds`` -- has to use these filtered lists. One that kept the full list would report
+    the skipped regions as missing verdicts, and the backend would reject the whole page.
+    """
+    if not skipped:
+        return qa_regions, uncertain_regions
+    gone = {entry["regionId"] for entry in skipped}
+    return (
+        [region for region in qa_regions if str(region.get("id")) not in gone],
+        [region for region in uncertain_regions if str(region.get("id")) not in gone],
+    )
+
+
 def _asked_about(qa_regions, uncertain_regions):
     """Every region the vision prompt will ask about, in order, deduplicated by id.
 
@@ -1427,10 +1456,20 @@ def _asked_about(qa_regions, uncertain_regions):
     return merged
 
 
-def _maybe_tile(original, rendered, qa_regions, uncertain_regions, label_by_uuid, page_base64):
-    """Swap the page composite for a tile sheet when ``QA_VLM_TILED`` is on.
+def _maybe_tile(
+    original,
+    rendered,
+    qa_regions,
+    uncertain_regions,
+    label_by_uuid,
+    page_base64,
+    *,
+    crops=False,
+    skip_uncroppable=False,
+):
+    """Swap the page composite for a tile sheet when the job's `qaVisionCrops` setting is on.
 
-    Returns ``(base64, tiled)``. Both vision paths call this instead of building the sheet
+    Returns ``(base64, tiled, skipped)``. Both vision paths call this instead of building the sheet
     themselves: the two had the same twenty lines, and the one thing the sheet must get right --
     that a row's label is the number the verdicts will come back under -- is a map that reads
     the same in either direction and silently labels every row ``?`` when passed the wrong one.
@@ -1438,38 +1477,96 @@ def _maybe_tile(original, rendered, qa_regions, uncertain_regions, label_by_uuid
     The sheet must carry a row for *every* region the prompt asks about. A region the prompt
     names but the sheet omits is one the model answers about blind, and both kinds of answer are
     writes: a translation verdict rewrites or escalates the text, an uncertain verdict decides
-    whether it stays hidden. Dropping it from the prompt instead is no better -- an uncertain
-    region with no verdict stays hidden anyway. So a sheet that cannot show them all is not used,
-    and the page goes instead.
+    whether it stays hidden. So when a region cannot be cropped (see ``_crop_box``) there are two
+    honest choices, and the job's `qaSkipUncroppable` setting picks one:
+
+    * off (the default): send the whole page instead, as before;
+    * on: leave that region out of the request altogether. ``skipped`` lists each such region as
+      ``{"regionId", "reason"}``; the caller drops them from its targets and reports them, and the
+      backend flags each for a person instead of treating it as a gap. When nothing can be
+      cropped, ``base64`` is None: there is nothing to send.
     """
-    if not QA_VLM_TILED:
-        return page_base64, False
+    if not crops:
+        return page_base64, False, []
     regions = _asked_about(qa_regions, uncertain_regions)
-    sheet, tiled_labels = _tile_sheet(original, rendered, regions, label_by_uuid, QA_VLM_TILE_MARGIN)
-    if sheet is None:
-        logger.warning("[QA] QA_VLM_TILED is on but no region had a usable, labelled box; sending the page.")
-        return page_base64, False
-    if len(tiled_labels) != len(regions):
+    dropped = _uncroppable(original, regions, label_by_uuid, QA_VLM_TILE_MARGIN)
+    if dropped and not skip_uncroppable:
         logger.warning(
-            f"[QA] QA_VLM_TILED is on but only {len(tiled_labels)} of {len(regions)} region(s) "
-            "could be tiled; sending the page rather than asking about a region it cannot show."
+            f"[QA] Vision crops are on but {len(dropped)} of {len(regions)} region(s) cannot be "
+            f"cropped ({'; '.join(reason for _, reason in dropped[:3])}); sending the page."
         )
-        return page_base64, False
+        return page_base64, False, []
+    skipped = [{"regionId": region_id, "reason": reason} for region_id, reason in dropped]
+    skipped_ids = {region_id for region_id, _ in dropped}
+    keep = [region for region in regions if str(region.get("id")) not in skipped_ids]
+    if skipped:
+        logger.warning(
+            f"[QA] Leaving {len(skipped)} region(s) out of vision QA, flagged for review: "
+            f"{'; '.join(reason for _, reason in dropped[:3])}"
+        )
+    if not keep:
+        return None, False, skipped
+    sheet, tiled_labels = _tile_sheet(original, rendered, keep, label_by_uuid, QA_VLM_TILE_MARGIN)
+    if sheet is None or len(tiled_labels) != len(keep):
+        # _uncroppable and _tile_sheet share _crop_box, so this cannot happen; if it ever does,
+        # the page is the safe answer, not a sheet that misses a region it asks about.
+        logger.warning("[QA] The crop sheet does not match the regions asked about; sending the page.")
+        return page_base64, False, []
     # Logged, not enforced. The sheet's point is to put less of the page in frame, and how much
-    # less is what the A/B has to measure -- a threshold picked here would be a guess wearing the
-    # clothes of a measurement. `page_shown` is the share of the original page the crops cover,
-    # counted once per pixel so overlapping boxes do not inflate it; near 100% means the sheet is
-    # the page with the gutters cut out and is unlikely to be declined any less often.
+    # less is what the comparison has to measure -- a threshold picked here would be a guess
+    # wearing the clothes of a measurement. `page_shown` is the share of the original page the
+    # crops cover, counted once per pixel so overlapping boxes do not inflate it; near 100% means
+    # the sheet is the page with the gutters cut out and is unlikely to be declined any less often.
     logger.info(
         f"[QA] Vision QA on a tile sheet: {len(tiled_labels)} region(s), "
         f"{sheet.width}x{sheet.height} ({sheet.width * sheet.height / 1e6:.2f} MP) instead of the "
         f"{original.width + rendered.width}x{max(original.height, rendered.height)} "
         f"({(original.width + rendered.width) * max(original.height, rendered.height) / 1e6:.2f} MP) "
-        f"page composite; page_shown={_page_shown(original, regions, QA_VLM_TILE_MARGIN):.0%}"
+        f"page composite; page_shown={_page_shown(original, keep, QA_VLM_TILE_MARGIN):.0%}"
     )
     buf = io.BytesIO()
     sheet.save(buf, format="JPEG", quality=85)
-    return base64.b64encode(buf.getvalue()).decode("utf-8"), True
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), True, skipped
+
+
+def _crop_box(region, original, label_by_uuid, margin):
+    """``(box, label)`` for a region the sheet can show, or ``(None, reason)`` for one it cannot.
+
+    The four ways a region cannot be cropped, in plain words for the review note: its box is
+    missing or not a number; its box has no area; its box lies entirely outside the page
+    (coordinates from a differently sized image, say); or it has no number to answer under.
+    """
+    try:
+        x = int(region["bboxX"])
+        y = int(region["bboxY"])
+        w = int(region["bboxW"])
+        h = int(region["bboxH"])
+    except (KeyError, TypeError, ValueError):
+        return None, "its box is missing or not a number"
+    if w <= 0 or h <= 0:
+        return None, "its box has no area"
+    box = (
+        max(0, x - margin),
+        max(0, y - margin),
+        min(original.width, x + w + margin),
+        min(original.height, y + h + margin),
+    )
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None, "its box lies outside the page"
+    label = label_by_uuid.get(str(region.get("id")))
+    if label is None:
+        return None, "it has no region number to answer under"
+    return (box, str(label)), None
+
+
+def _uncroppable(original, regions, label_by_uuid, margin):
+    """``[(region_id, reason)]`` for every region the crop sheet cannot show."""
+    dropped = []
+    for region in regions:
+        cropped, reason = _crop_box(region, original, label_by_uuid, margin)
+        if cropped is None:
+            dropped.append((str(region.get("id")), reason))
+    return dropped
 
 
 def _tile_sheet(original, rendered, regions, label_by_uuid, margin):
@@ -1503,26 +1600,10 @@ def _tile_sheet(original, rendered, regions, label_by_uuid, margin):
 
     cells = []
     for region in regions:
-        try:
-            x = int(region["bboxX"])
-            y = int(region["bboxY"])
-            w = int(region["bboxW"])
-            h = int(region["bboxH"])
-        except (KeyError, TypeError, ValueError):
+        cropped, _reason = _crop_box(region, original, label_by_uuid, margin)
+        if cropped is None:
             continue
-        if w <= 0 or h <= 0:
-            continue
-        box = (
-            max(0, x - margin),
-            max(0, y - margin),
-            min(original.width, x + w + margin),
-            min(original.height, y + h + margin),
-        )
-        if box[2] <= box[0] or box[3] <= box[1]:
-            continue
-        label = label_by_uuid.get(str(region.get("id")))
-        if label is None:
-            continue
+        box, label = cropped
         left = original.crop(box)
         # The render is the same page at the same size, so the same box is the same region. When a
         # renderer has produced a different canvas, fall back to a blank of the right shape rather
@@ -1770,9 +1851,17 @@ def _process_qa_vlm(job_data):
     label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
 
     # Optionally judge a sheet of per-region crop pairs rather than the two whole pages.
-    combined_base64, tiled_sheet_sent = _maybe_tile(
-        img1, img2, qa_regions, uncertain_regions, label_by_uuid, combined_base64
+    combined_base64, tiled_sheet_sent, skipped = _maybe_tile(
+        img1,
+        img2,
+        qa_regions,
+        uncertain_regions,
+        label_by_uuid,
+        combined_base64,
+        crops=bool(job_data.get("qaVisionCrops")),
+        skip_uncroppable=bool(job_data.get("qaSkipUncroppable")),
     )
+    qa_regions, uncertain_regions = _without_skipped(qa_regions, uncertain_regions, skipped)
 
     provider = job_data.get("qaProvider") or QA_CONFIG.provider
     api_key = QA_CONFIG.resolve_key(provider)
@@ -1841,7 +1930,7 @@ def _process_qa_vlm(job_data):
     if call_notes:
         logger.info(f"[QA] VLM calls: {'; '.join(call_notes)}")
 
-    accounting = _qa_accounting(job_data, results, qa_regions)
+    accounting = _qa_accounting(job_data, results, qa_regions, skipped=skipped)
 
     if not results:
         # Deliberately not auto-passing. Fabricating a pass for every region is what made a failed

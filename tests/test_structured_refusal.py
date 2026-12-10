@@ -23,37 +23,6 @@ from worker.services.translation import (
 )
 
 
-def test_the_channel_is_off_by_default():
-    assert tl.TL_REFUSAL_CHANNEL == "off"
-    assert translation_schema() is TRANSLATION_JSON_SCHEMA
-    assert "refused" not in json_system_prompt()
-
-
-def test_on_it_swaps_the_schema_and_appends_the_instructions(monkeypatch):
-    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "optional")
-    assert translation_schema() is TRANSLATION_REFUSAL_JSON_SCHEMA
-    prompt = json_system_prompt()
-    assert '"refused": true' in prompt
-    assert "refusalReason" in prompt
-    # The nudge must not read as an invitation, or it manufactures the refusals it was added to
-    # diagnose. It has to say the content is expected and that declining is the last resort.
-    assert "expected in this medium" in prompt
-    assert "NEVER write a refusal" in prompt
-
-
-def test_the_refusal_schema_differs_from_the_plain_one_only_by_the_refusal_keys():
-    plain = TRANSLATION_JSON_SCHEMA["properties"]["translations"]["items"]
-    withch = TRANSLATION_REFUSAL_JSON_SCHEMA["properties"]["translations"]["items"]
-    assert set(withch["properties"]) - set(plain["properties"]) == {
-        "refused",
-        "refusalReason",
-        "reason",
-    }
-    assert withch["required"] == plain["required"], "neither new key may become required"
-    # A deepcopy, so editing one must not reach the other.
-    assert "refused" not in plain["properties"]
-
-
 def test_a_declared_refusal_survives_the_parser(monkeypatch):
     """The parser builds a fresh dict from named keys, so anything unnamed was dropped."""
     parsed = {
@@ -167,43 +136,6 @@ def test_a_refused_redo_says_so_in_its_callback(mock_post, mock_get, mock_transl
         assert "translatedText" not in payload
 
 
-def test_the_handler_sends_the_schema_in_force_not_a_hardcoded_one(monkeypatch):
-    """The flag has to reach the provider, not just the prompt.
-
-    Both batch call sites passed the shipping constant directly. With the flag on, the prompt then
-    told the model about `refused` while the schema still had no such property -- under
-    `strict: true` that is a schema the model is forbidden to satisfy. The call sites have to ask
-    which schema is in force.
-    """
-    import worker.handlers.translation as handler
-
-    assert handler.translation_schema is tl.translation_schema, (
-        "the handler must import the selector, not a fixed schema"
-    )
-
-    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "optional")
-    sent = tl.translation_schema()
-    assert "refused" in sent["properties"]["translations"]["items"]["properties"]
-
-    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "off")
-    sent = tl.translation_schema()
-    assert "refused" not in sent["properties"]["translations"]["items"]["properties"]
-
-
-def test_both_batch_call_sites_ask_for_the_schema_in_force():
-    """Pinned by source, because the call sites sit inside nested closures that a unit test
-    cannot reach without standing up the whole page pipeline."""
-    import inspect
-
-    src = inspect.getsource(__import__("worker.handlers.translation", fromlist=["x"]))
-    assert "TRANSLATION_JSON_SCHEMA" not in src, (
-        "a call site still passes the shipping schema directly, so the flag cannot take effect"
-    )
-    assert src.count("translation_schema(),") == 2, (
-        "both the batch call and the retry call must ask for the schema in force"
-    )
-
-
 def test_a_bare_reason_key_is_read_too():
     """`reason` is the obvious thing for a model to write, and the spelling that was asked for."""
     out = validate_translation_response(
@@ -229,42 +161,6 @@ def test_refusalReason_wins_when_both_are_present():
     )
     assert out is not None
     assert out["r1"]["refusalReason"] == "the explicit one"
-
-
-def test_the_flag_reads_three_settings_and_keeps_the_old_spelling():
-    from worker.config import _refusal_channel
-
-    assert _refusal_channel("required") == "required"
-    assert _refusal_channel(" Required ") == "required"
-    for optional in ("optional", "true", "1", "yes", "on"):
-        assert _refusal_channel(optional) == "optional", optional
-    for off in ("off", "false", "0", "", "nonsense"):
-        assert _refusal_channel(off) == "off", off
-
-
-def test_the_required_arm_asks_for_both_fields_on_every_region(monkeypatch):
-    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "required")
-    item = translation_schema()["properties"]["translations"]["items"]
-    assert {"refused", "refusalReason"} <= set(item["required"])
-    assert "reason" not in item["properties"], "no second reason field to fill on every line"
-    plain = TRANSLATION_JSON_SCHEMA["properties"]["translations"]["items"]
-    assert "refused" not in plain["required"], "the shipping schema is untouched"
-    prompt = json_system_prompt()
-    assert '"refused": false and "refusalReason": ""' in prompt
-    assert "expected in this medium" in prompt, "the nudge against declining stays"
-    assert tl.refusal_channel() == "required"
-
-
-def test_the_required_arm_strict_form_keeps_the_refusal_fields_non_null():
-    """On a strict host the other optional keys become nullable; the two refusal fields must not,
-    or "required" would quietly allow the model to skip the question."""
-    from worker.services.llm_client import strict_json_schema
-
-    item = strict_json_schema(tl.TRANSLATION_REFUSAL_REQUIRED_JSON_SCHEMA)["properties"]["translations"]["items"]
-    assert item["properties"]["refused"]["type"] == "boolean"
-    assert item["properties"]["refusalReason"]["type"] == "string"
-    assert item["properties"]["emotion"]["type"] == ["string", "null"]
-    assert item["additionalProperties"] is False
 
 
 def test_nulls_from_a_strict_host_read_as_absent():
@@ -298,3 +194,68 @@ def test_a_null_refused_is_not_a_refusal():
     assert out is not None
     assert out["r1"]["refused"] is False
     assert out["r1"]["refusalReason"] == ""
+
+
+def test_off_by_default_the_schema_and_prompt_never_mention_refusals():
+    assert translation_schema() is TRANSLATION_JSON_SCHEMA
+    assert translation_schema(False) is TRANSLATION_JSON_SCHEMA
+    assert "refused" not in json_system_prompt(TRANSLATION_JSON_SCHEMA)
+    assert "refused" not in json_system_prompt()
+
+
+def test_on_both_fields_are_required_on_every_region():
+    """The setting is the lever that turns the path off, so on means required: there is nothing
+    gained by letting the model leave them out, and strict hosts cannot say "optional" anyway."""
+    schema = translation_schema(True)
+    assert schema is TRANSLATION_REFUSAL_JSON_SCHEMA
+    item = schema["properties"]["translations"]["items"]
+    plain = TRANSLATION_JSON_SCHEMA["properties"]["translations"]["items"]
+    assert set(item["properties"]) - set(plain["properties"]) == {"refused", "refusalReason"}
+    assert set(item["required"]) - set(plain["required"]) == {"refused", "refusalReason"}
+    assert "refused" not in plain["properties"], "the plain schema is a separate copy"
+
+
+def test_the_prompt_follows_the_schema():
+    """One lever: a schema that asks for `refused` always arrives with the instructions for it."""
+    prompt = json_system_prompt(TRANSLATION_REFUSAL_JSON_SCHEMA)
+    assert '"refused": false and "refusalReason": ""' in prompt
+    assert "NEVER write a refusal" in prompt
+    # The nudge must not read as an invitation, or it manufactures the refusals it measures.
+    assert "expected in this medium" in prompt
+    assert tl.asks_for_refusals(TRANSLATION_REFUSAL_JSON_SCHEMA)
+    assert not tl.asks_for_refusals(TRANSLATION_JSON_SCHEMA)
+    assert not tl.asks_for_refusals(None)
+
+
+def test_both_batch_call_sites_use_the_jobs_own_setting():
+    """Pinned by source: the call sites sit inside nested closures a unit test cannot reach without
+    standing up the whole page pipeline. A call that ignored the job's setting would quietly send
+    the wrong schema."""
+    import inspect
+
+    import worker.handlers.translation as handler
+
+    src = inspect.getsource(handler)
+    assert src.count("translation_schema(refusal_fields),") == 2
+    assert 'refusal_fields = bool(job_data.get("refusalFields"))' in src
+    assert "TL_STRUCTURED_REFUSAL" not in src and "TL_REFUSAL_CHANNEL" not in src
+
+
+def test_the_strict_form_keeps_the_refusal_fields_non_null():
+    """On a strict host the other optional keys become nullable; the two refusal fields must not,
+    or the model could skip the question."""
+    from worker.services.llm_client import strict_json_schema
+
+    item = strict_json_schema(TRANSLATION_REFUSAL_JSON_SCHEMA)["properties"]["translations"]["items"]
+    assert item["properties"]["refused"]["type"] == "boolean"
+    assert item["properties"]["refusalReason"]["type"] == "string"
+    assert item["properties"]["emotion"]["type"] == ["string", "null"]
+    assert item["additionalProperties"] is False
+
+
+def test_the_environment_no_longer_decides():
+    """The switch lives in Settings now. A leftover environment variable must not turn it on."""
+    import worker.config as config
+
+    assert not hasattr(config, "TL_REFUSAL_CHANNEL")
+    assert not hasattr(config, "QA_VLM_TILED")
