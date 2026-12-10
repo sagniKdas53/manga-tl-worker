@@ -11,13 +11,15 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
 import requests
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from worker.config import (
     CALLBACK_URL,
     QA_CONFIG,
     QA_MODE,
     QA_VLM_FALLBACK_MODELS,
+    QA_VLM_TILE_MARGIN,
+    QA_VLM_TILED,
     backend_headers,
     is_usable_model,
     log_payload,
@@ -988,14 +990,18 @@ You MUST return a JSON object containing a "results" key with an array of object
         logger.error(f"[QA] Error combining images: {e}")
         raise
 
-    # The VLM sees the complete page and every successful translation-layer element. It decides
+    # The VLM sees every successful translation-layer element -- the complete page by default,
+    # or one crop pair per region when QA_VLM_TILED is on. It decides
     # which candidate SFX/gibberish must be hidden after visual inspection, and -- as in VLM mode --
     # what each uncertain region (`cleanup_review`: cleanup found no glyphs) really is. Without
     # those verdicts the backend keeps such a region's text hidden for good.
     uncertain_regions = [r for r in ocr_regions if r.get("qaStatus") == "cleanup_review"]
     uuid_by_label = _region_labels(ocr_regions)
     label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
-    prompt_vlm = _vlm_qa_prompt(qa_regions, uncertain_regions, label_by_uuid)
+
+    # Optionally judge a sheet of per-region crop pairs rather than the two whole pages.
+    combined_base64, tiled_sheet_sent = _maybe_tile(img1, img2, qa_regions, label_by_uuid, combined_base64)
+    prompt_vlm = _vlm_qa_prompt(qa_regions, uncertain_regions, label_by_uuid, tiled=tiled_sheet_sent)
 
     vlm_api_key = QA_CONFIG.resolve_key(provider)
     routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
@@ -1366,8 +1372,117 @@ You MUST return a JSON object containing a "results" key with an array of object
         raise
 
 
-def _vlm_qa_prompt(targets, uncertain, label_by_uuid):
-    """The vision-QA prompt for translated ``targets`` and cleanup-``uncertain`` regions."""
+def _maybe_tile(original, rendered, regions, label_by_uuid, page_base64):
+    """Swap the page composite for a tile sheet when ``QA_VLM_TILED`` is on.
+
+    Returns ``(base64, tiled)``. Both vision paths call this instead of building the sheet
+    themselves: the two had the same twenty lines, and the one thing the sheet must get right --
+    that a row's label is the number the verdicts will come back under -- is a map that reads
+    the same in either direction and silently labels every row ``?`` when passed the wrong one.
+
+    Falls back to the page whenever no region has a usable box, so turning the flag on cannot
+    leave QA with nothing to look at.
+    """
+    if not QA_VLM_TILED:
+        return page_base64, False
+    sheet, tiled_labels = _tile_sheet(original, rendered, regions, label_by_uuid, QA_VLM_TILE_MARGIN)
+    if sheet is None:
+        logger.warning("[QA] QA_VLM_TILED is on but no region had a usable box; sending the page.")
+        return page_base64, False
+    logger.info(
+        f"[QA] Vision QA on a tile sheet: {len(tiled_labels)} region(s), "
+        f"{sheet.width}x{sheet.height} instead of the {original.width + rendered.width}x"
+        f"{max(original.height, rendered.height)} page composite"
+    )
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), True
+
+
+def _tile_sheet(original, rendered, regions, label_by_uuid, margin):
+    """One image of per-region crop pairs, instead of two whole pages side by side.
+
+    Each row is a region: its box from the original page beside the same box from the render, with
+    ``margin`` pixels of surrounding artwork so a collision with neighbouring linework is still
+    visible. Rows are labelled with the number the Reader shows, which is what the prompt and the
+    verdicts use, so the model never has to be told where a region is -- it is looking at it.
+
+    The point is how much *less* of the page this is. The composite it replaces is the only
+    transmission in the pipeline that carries a complete plate; this carries the bubbles and a
+    border around them. It is also the only form in which a page that is refused whole can still
+    be judged at all.
+
+    ``label_by_uuid`` maps region uuid to that number. A region it cannot label is dropped: an
+    unlabelled row is one whose verdict could not be matched back to a region, which is worse
+    than not sending it. Hand this the reverse map and every row drops, so the caller falls back
+    to the page and says so, instead of asking for verdicts on a sheet of anonymous crops.
+
+    Returns ``(image, labels_in_order)`` or ``(None, [])`` when no region has a usable, labelled
+    box.
+    """
+    label_width = 46
+    gap = 8
+    rows = []
+    for region in regions:
+        try:
+            x = int(region["bboxX"])
+            y = int(region["bboxY"])
+            w = int(region["bboxW"])
+            h = int(region["bboxH"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        box = (
+            max(0, x - margin),
+            max(0, y - margin),
+            min(original.width, x + w + margin),
+            min(original.height, y + h + margin),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            continue
+        left = original.crop(box)
+        # The render is the same page at the same size, so the same box is the same region. When a
+        # renderer has produced a different canvas, fall back to a blank of the right shape rather
+        # than cropping somewhere arbitrary and inviting a verdict about the wrong bubble.
+        right = rendered.crop(box) if rendered.size == original.size else Image.new("RGB", left.size, (255, 255, 255))
+        label = label_by_uuid.get(str(region.get("id")))
+        if label is None:
+            continue
+        rows.append((str(label), left, right))
+
+    if not rows:
+        return None, []
+
+    width = label_width + max(left.width + gap + right.width for _, left, right in rows) + gap
+    height = sum(max(left.height, right.height) + gap for _, left, right in rows) + gap
+    sheet = Image.new("RGB", (width, height), (235, 235, 235))
+    draw = ImageDraw.Draw(sheet)
+    labels = []
+    offset = gap
+    for label, left, right in rows:
+        sheet.paste(left, (label_width, offset))
+        sheet.paste(right, (label_width + left.width + gap, offset))
+        draw.text((6, offset + 4), str(label), fill=(0, 0, 0))
+        # A hairline between the pair, so a wide crop is not read as one picture.
+        divider = label_width + left.width + gap // 2
+        draw.line(
+            [(divider, offset), (divider, offset + max(left.height, right.height))],
+            fill=(160, 160, 160),
+        )
+        labels.append(str(label))
+        offset += max(left.height, right.height) + gap
+    return sheet, labels
+
+
+def _vlm_qa_prompt(targets, uncertain, label_by_uuid, tiled=False):
+    """The vision-QA prompt for translated ``targets`` and cleanup-``uncertain`` regions.
+
+    ``tiled`` says which picture was sent, because the prompt tells the model where to look.
+    Describing two whole pages while sending a sheet of crops is worse than either on its own:
+    the model is told to check a layout it cannot see and to find regions by coordinates that
+    no longer mean anything.
+    """
     regions_metadata = [
         {
             "regionId": label_by_uuid[str(r["id"])],
@@ -1401,7 +1516,7 @@ def _vlm_qa_prompt(targets, uncertain, label_by_uuid):
         uncertain_section = f"""
 
 UNCERTAIN REGIONS. OCR reported text at these boxes, but the text detector found no lettering
-inside them. Look at each box on the ORIGINAL page (left) and classify what is really there:
+inside them. Look at each box on the original artwork and classify what is really there:
 - "dialogue": lettering meant for the reader -- speech, thoughts, narration, captions.
 - "sfx": a sound effect or drawn onomatopoeia -- it stays as the artist drew it.
 - "background_text": text that is part of the scenery -- signs, book spines, posters, labels,
@@ -1413,7 +1528,17 @@ Give one entry per uncertain region in "uncertainChecks", with a one-sentence "r
 Uncertain regions:
 {json.dumps(uncertain_metadata, ensure_ascii=False, indent=2)}"""
 
-    return f"""You are an expert Japanese-to-English manga translator and typesetting reviewer. Given the original Japanese manga page (left) and the English typeset page (right), verify: (1) OCR accuracy by comparing visible Japanese text against transcription, (2) Translation quality and natural English, (3) Typesetting quality — text fitting, overflow, readability.
+    layout = (
+        "Given a sheet of regions, one per row: each row is labelled with its region id and shows "
+        "that region's artwork from the original Japanese page on the left and the same region "
+        "from the English typeset page on the right, separated by a thin grey line. Each crop "
+        "carries a margin of surrounding artwork so you can see collisions with nearby linework. "
+        "You are seeing only the regions listed below, not the whole page, so judge each region on "
+        "its own and do not comment on page-level composition or on anything outside these crops."
+        if tiled
+        else "Given the original Japanese manga page (left) and the English typeset page (right),"
+    )
+    return f"""You are an expert Japanese-to-English manga translator and typesetting reviewer. {layout} verify: (1) OCR accuracy by comparing visible Japanese text against transcription, (2) Translation quality and natural English, (3) Typesetting quality — text fitting, overflow, readability.
 
 Each region is identified by its number ("regionId"). Copy that number exactly; do not invent,
 renumber or skip regions.
@@ -1541,6 +1666,9 @@ def _process_qa_vlm(job_data):
     uuid_by_label = _region_labels(ocr_regions)
     label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
 
+    # Optionally judge a sheet of per-region crop pairs rather than the two whole pages.
+    combined_base64, tiled_sheet_sent = _maybe_tile(img1, img2, qa_regions, label_by_uuid, combined_base64)
+
     provider = job_data.get("qaProvider") or QA_CONFIG.provider
     api_key = QA_CONFIG.resolve_key(provider)
     routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
@@ -1550,7 +1678,7 @@ def _process_qa_vlm(job_data):
     call_notes = []
 
     def ask(model, targets, uncertain):
-        prompt = _vlm_qa_prompt(targets, uncertain, label_by_uuid)
+        prompt = _vlm_qa_prompt(targets, uncertain, label_by_uuid, tiled=tiled_sheet_sent)
         if model is None:
             local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
             if not local_vlm_model:

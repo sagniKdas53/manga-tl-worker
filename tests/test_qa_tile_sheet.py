@@ -1,0 +1,175 @@
+"""The tiled vision-QA sheet.
+
+Hybrid and VLM mode both build one image from the full original page beside the full render --
+the only transmission in the pipeline that carries a complete plate, since every OCR path sends
+region crops. A sheet of per-region crop pairs carries the bubbles and a border instead.
+
+What these pin is the geometry and the honesty of the prompt, not a refusal rate: whether the
+sheet is refused less often is a measurement, and the flag stays off until it has been taken.
+"""
+
+from PIL import Image
+
+from worker.handlers.qa import _tile_sheet, _vlm_qa_prompt
+
+PAGE = (400, 600)
+
+
+def _regions():
+    return [
+        {"id": "r1", "bboxX": 10, "bboxY": 20, "bboxW": 80, "bboxH": 40, "text": "あ"},
+        {"id": "r2", "bboxX": 200, "bboxY": 300, "bboxW": 60, "bboxH": 50, "text": "い"},
+    ]
+
+
+def _labels():
+    return {"r1": "1", "r2": "2"}
+
+
+def test_the_sheet_is_far_smaller_than_the_page_composite():
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    rendered = Image.new("RGB", PAGE, (250, 250, 250))
+    sheet, labels = _tile_sheet(original, rendered, _regions(), _labels(), 24)
+    assert sheet is not None
+    assert labels == ["1", "2"]
+    composite_area = (PAGE[0] * 2) * PAGE[1]
+    assert sheet.width * sheet.height < composite_area / 2, (
+        "the point of the sheet is how much less of the page it carries"
+    )
+
+
+def test_a_region_with_no_usable_box_is_skipped_not_fatal():
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    rendered = Image.new("RGB", PAGE, (255, 255, 255))
+    regions = [
+        *_regions(),
+        {"id": "r3", "bboxX": 0, "bboxY": 0, "bboxW": 0, "bboxH": 0},
+        {"id": "r4"},
+        {"id": "r5", "bboxX": "x", "bboxY": None, "bboxW": 5, "bboxH": 5},
+    ]
+    sheet, labels = _tile_sheet(original, rendered, regions, _labels(), 8)
+    assert sheet is not None
+    assert labels == ["1", "2"]
+
+
+def test_no_usable_region_reports_nothing_so_the_caller_can_fall_back():
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    rendered = Image.new("RGB", PAGE, (255, 255, 255))
+    sheet, labels = _tile_sheet(original, rendered, [{"id": "r1"}], _labels(), 8)
+    assert sheet is None
+    assert labels == []
+
+
+def test_a_box_at_the_page_edge_is_clamped():
+    """A margin must not push the crop outside the image."""
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    rendered = Image.new("RGB", PAGE, (255, 255, 255))
+    edge = [{"id": "r1", "bboxX": 0, "bboxY": 0, "bboxW": PAGE[0], "bboxH": PAGE[1]}]
+    sheet, labels = _tile_sheet(original, rendered, edge, _labels(), 50)
+    assert sheet is not None
+    assert labels == ["1"]
+
+
+def test_a_render_of_a_different_size_does_not_crop_the_wrong_place():
+    """Same box means the same region only when both images are the same page at the same size."""
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    rendered = Image.new("RGB", (200, 300), (255, 255, 255))
+    sheet, labels = _tile_sheet(original, rendered, _regions(), _labels(), 8)
+    assert sheet is not None
+    assert labels == ["1", "2"]
+
+
+def test_the_prompt_says_which_picture_was_sent():
+    """Describing two whole pages while sending crops tells the model to check a layout it cannot
+    see and to find regions by coordinates that no longer mean anything."""
+    targets = [
+        {
+            "id": "r1",
+            "text": "あ",
+            "translatedText": "Ah",
+            "bboxX": 10,
+            "bboxY": 20,
+            "bboxW": 80,
+            "bboxH": 40,
+        }
+    ]
+    label_by_uuid = {"r1": "1"}
+
+    page_prompt = _vlm_qa_prompt(targets, [], label_by_uuid, tiled=False)
+    assert "page (left)" in page_prompt
+    assert "sheet of regions" not in page_prompt
+
+    tiled_prompt = _vlm_qa_prompt(targets, [], label_by_uuid, tiled=True)
+    assert "sheet of regions" in tiled_prompt
+    assert "not the whole page" in tiled_prompt
+    assert "page (left)" not in tiled_prompt
+
+
+def test_rows_are_labelled_with_the_number_the_verdicts_come_back_under(monkeypatch):
+    """The label map reads the same in either direction and fails silently when reversed.
+
+    `_region_labels` gives label -> uuid; the sheet needs uuid -> label. Hand it the first and
+    every row is labelled "?", so a verdict cannot be matched to the region it is about -- and
+    nothing raises. `_maybe_tile` exists so there is one place to get this right; this pins it.
+    """
+    import worker.handlers.qa as qa
+
+    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    rendered = Image.new("RGB", PAGE, (255, 255, 255))
+
+    captured = {}
+    real = qa._tile_sheet
+
+    def spy(orig, rend, regions, label_map, margin):
+        sheet, labels = real(orig, rend, regions, label_map, margin)
+        captured["labels"] = labels
+        return sheet, labels
+
+    monkeypatch.setattr(qa, "_tile_sheet", spy)
+    encoded, tiled = qa._maybe_tile(original, rendered, _regions(), _labels(), "page-bytes")
+
+    assert tiled is True
+    assert encoded != "page-bytes"
+    assert captured["labels"] == ["1", "2"], "a row labelled '?' cannot be matched to a verdict"
+
+
+def test_the_flag_off_leaves_the_page_bytes_untouched():
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    encoded, tiled = qa._maybe_tile(original, original, _regions(), _labels(), "page-bytes")
+    assert (encoded, tiled) == ("page-bytes", False)
+
+
+def test_no_usable_box_falls_back_to_the_page_rather_than_sending_nothing(monkeypatch):
+    import worker.handlers.qa as qa
+
+    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    encoded, tiled = qa._maybe_tile(original, original, [{"id": "r1"}], _labels(), "page-bytes")
+    assert (encoded, tiled) == ("page-bytes", False)
+
+
+def test_a_reversed_label_map_falls_back_to_the_page_instead_of_anonymous_crops(monkeypatch):
+    """`_region_labels` returns label -> uuid; the sheet needs uuid -> label.
+
+    Both maps are dicts of short strings, so the wrong one type-checks, builds a sheet and
+    returns verdicts that cannot be matched to any region. Dropping unlabelled rows turns that
+    into the fallback path, which warns and sends the page.
+    """
+    import worker.handlers.qa as qa
+
+    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    reversed_map = {label: uuid for uuid, label in _labels().items()}
+
+    encoded, tiled = qa._maybe_tile(original, original, _regions(), reversed_map, "page-bytes")
+    assert (encoded, tiled) == ("page-bytes", False)
+
+
+def test_one_labelled_region_among_unlabelled_ones_sends_only_that_row():
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    sheet, labels = _tile_sheet(original, original, _regions(), {"r2": "2"}, 8)
+    assert sheet is not None
+    assert labels == ["2"]

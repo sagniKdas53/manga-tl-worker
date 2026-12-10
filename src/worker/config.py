@@ -275,6 +275,27 @@ ENABLE_QA_AUDIT_CACHE = os.environ.get("ENABLE_QA_AUDIT_CACHE", "false").lower()
 )
 QA_AUDIT_CACHE_DIR = os.environ.get("QA_AUDIT_CACHE_DIR", "/app/data/qa_audit")
 
+# Send vision QA a sheet of per-region crop pairs instead of the whole page beside the whole
+# render.
+#
+# Both hybrid and VLM mode build one image: the full original page and the full rendered page
+# pasted side by side, JPEG q85, with no crop and no downscale. It is the only place in the
+# pipeline that transmits a complete page -- every OCR path sends region crops -- and it is the
+# transmission a model is most likely to decline, because the whole plate is in frame including
+# everything the regions are not. A model that refuses the sheet has refused far less of the page.
+#
+# Off by default until the refusal rates are measured side by side; a crop sheet is a different
+# picture, and whether it judges typesetting as well as the full page is a separate question from
+# whether it is refused less often.
+QA_VLM_TILED = os.environ.get("QA_VLM_TILED", "false").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+# Pixels of artwork kept around each region's box, so the model can see whether text collides
+# with its surroundings rather than only what is inside the box.
+QA_VLM_TILE_MARGIN = int(os.environ.get("QA_VLM_TILE_MARGIN", "24"))
+
 # Callback & Auth Configs
 CALLBACK_URL = os.environ.get("BACKEND_CALLBACK_URL", "http://localhost:8080/api/internal/jobs/callback")
 INTERNAL_API_TOKEN = os.environ.get("INTERNAL_API_TOKEN", "")
