@@ -115,6 +115,10 @@ def test_process_region_redo_translation(mock_post, mock_get, mock_translate, mo
         model=None,
         context_str=None,
         start_at_fallback=False,
+        # The dict translate_text fills in with the reason nothing came back, so a refused redo
+        # can say so instead of looking like a redo that silently did nothing. Empty here
+        # because this redo succeeded.
+        outcome={},
     )
     # A successful redo reports its text and says the redo was a translation, so the backend can
     # tell which job the callback belongs to without inferring it from the payload's shape.

@@ -193,6 +193,7 @@ def process_region_redo(job_data):
                 f"use_fallback_models={use_fallback_models} target_lang={target_lang} "
                 f"start_at_fallback={_truthy(job_data.get('startAtFallback'))}"
             )
+            tl_outcome = {}
             translated = translate_text(
                 text,
                 source_lang=lang,
@@ -203,6 +204,7 @@ def process_region_redo(job_data):
                 model=job_data.get("tlModel"),
                 context_str=context_str,
                 start_at_fallback=_truthy(job_data.get("startAtFallback")),
+                outcome=tl_outcome,
             )
             # Only report text when there is text. The backend keeps the region's previous
             # translation when a redo produced nothing, and it needs `redoType` to know which
@@ -212,6 +214,22 @@ def process_region_redo(job_data):
                 callback_payload["translationFailed"] = False
             else:
                 callback_payload["translationFailed"] = True
+                # Say which kind of nothing this was. A refused redo and a timed-out redo both
+                # leave the region's previous translation in place and look identical in the
+                # Reader; only this tells the user whether to change the model or just try again.
+                # The single-region path sends no JSON, so there is no declared reason here --
+                # the classifier's verdict is all there is.
+                verdict = tl_outcome.get("verdict")
+                if verdict is not None and verdict.refused:
+                    callback_payload["failureReason"] = "refused"
+                    callback_payload["refusalDetail"] = (
+                        "the model declined this region" if not verdict.category else verdict.category
+                    )
+                elif verdict is not None and verdict.unreadable:
+                    callback_payload["failureReason"] = "unreadable"
+                    callback_payload["refusalDetail"] = "the model could not make out the source text"
+                else:
+                    callback_payload["failureReason"] = "unavailable"
             logger.info(f"{req_prefix}Redo Translation result: '{translated}' (failed={translated is None})")
         except Exception as e:
             logger.error(f"{req_prefix}Redo Translation failed: {e}")

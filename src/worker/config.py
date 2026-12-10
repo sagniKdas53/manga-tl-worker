@@ -275,6 +275,26 @@ ENABLE_QA_AUDIT_CACHE = os.environ.get("ENABLE_QA_AUDIT_CACHE", "false").lower()
 )
 QA_AUDIT_CACHE_DIR = os.environ.get("QA_AUDIT_CACHE_DIR", "/app/data/qa_audit")
 
+# Ask the model to declare a refusal in the response instead of writing one into the
+# translation.
+#
+# An experiment, and off by default. Today a refusal has to be recognised from the shape of the
+# text, because the model puts its decline where the translation belongs -- all eight refusals in
+# the corpus were stored and typeset as if they were translations. A declared `refused` flag with
+# the model's own `refusalReason` would be unambiguous, and it would tell the user *why* the model
+# says it declined, which no amount of shape-matching can.
+#
+# The risk is the opposite one: handing a model an explicit refusal channel can invite it to use
+# the channel. A model that would have translated a page may decline it once declining is one
+# field away. Structured and prose refusals are counted under separate reasons so a measured
+# before/after answers that, rather than a guess. Shape-matching stays on either way: a model
+# that ignores the flag and writes prose is still caught.
+TL_STRUCTURED_REFUSAL = os.environ.get("TL_STRUCTURED_REFUSAL", "false").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+
 # Send vision QA a sheet of per-region crop pairs instead of the whole page beside the whole
 # render.
 #

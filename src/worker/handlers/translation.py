@@ -13,10 +13,9 @@ from worker.config import (
     redis_client,
 )
 from worker.services.layout import chunk_regions_by_conversation
-from worker.services.refusal import refusal_counts
+from worker.services.refusal import REFUSED, Verdict, record_refusal_outcome, refusal_counts
 from worker.services.region_policy import select_region_action
 from worker.services.translation import (
-    TRANSLATION_JSON_SCHEMA,
     build_context_string,
     classify_translation,
     is_valid_translation,
@@ -24,6 +23,7 @@ from worker.services.translation import (
     should_translate_region,
     translate_batch_llm,
     translate_text,
+    translation_schema,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,6 +91,10 @@ def process_translation(job_data):
     policy_skipped = {}
     cleanup_skipped = []
     failure_reasons = {}
+    # Why a region has no translation, in words meant for a person: the model's own reason when it
+    # declared one, otherwise the classifier's. Reported to the backend so the Reader can say the
+    # model declined rather than leaving the user to guess at the app or the provider.
+    refusal_details = {}
 
     def note_failure(region_id, answer, reason=None):
         """Why this region has no translation. The reason decides whether the job is re-queued.
@@ -195,7 +199,7 @@ def process_translation(job_data):
                 batch_res = translate_batch_llm(
                     chunk,
                     context_str,
-                    TRANSLATION_JSON_SCHEMA,
+                    translation_schema(),
                     request_id=request_id,
                     source_lang=source_lang,
                     target_lang=target_lang,
@@ -246,6 +250,40 @@ def process_translation(job_data):
             # structural can see them -- the envelope parses, the item has its id, the string is
             # non-empty -- so the ladder above never fired and the same model was asked again by
             # the retry pass and a third time per region. Classify the item itself.
+            # A declared refusal (TL_STRUCTURED_REFUSAL) outranks every shape rule: the model said
+            # so itself, and it came with its own reason, which no amount of shape-matching can
+            # supply. Read before the `translated_text` gate below, because a refusing item
+            # carries an empty translation -- left to that gate it would reach `note_failure`
+            # with no reason and be filed as "unavailable", which re-queues the whole job.
+            #
+            # `refused` alongside a usable translation is a model hedging, not declining. The
+            # translation is kept and the reason recorded as a note: throwing away work the model
+            # actually did, because it also ticked a box, would be the same mistake in reverse.
+            declared = isinstance(translated, dict) and translated.get("refused") is True
+            declared_reason = (translated.get("refusalReason") or "").strip() if isinstance(translated, dict) else ""
+            if declared and not translated_text:
+                note_failure(rid, None, reason="refused")
+                failed_batch_regions.append(r)
+                refused_chunk_ids.add(rid)
+                refusal_details[rid] = declared_reason or "the model declared a refusal and gave no reason"
+                record_refusal_outcome(
+                    provider,
+                    job_data.get("tlModel") or "",
+                    Verdict(REFUSED, "declared_refusal", declared_reason[:200]),
+                    stage="batch_item",
+                )
+                logger.warning(
+                    f"{req_prefix}Region {rid} was declined by the model through the refusal "
+                    f"channel; skipping the retry pass on the same model."
+                )
+                continue
+            if declared and translated_text:
+                logger.info(
+                    f"{req_prefix}Region {rid} came back marked refused but with a translation; "
+                    "keeping the translation and recording the reason as a note."
+                )
+                refusal_details[rid] = declared_reason
+
             verdict = classify_translation(translated_text) if translated_text else None
             if verdict is not None and not verdict.usable:
                 note_failure(rid, translated_text, reason=verdict.outcome)
@@ -263,6 +301,7 @@ def process_translation(job_data):
                     )
                 else:
                     refused_chunk_ids.add(rid)
+                    refusal_details.setdefault(rid, "the model answered with a refusal instead of a translation")
                     logger.warning(
                         f"{req_prefix}Region {rid} was refused inside the batch response "
                         f"(reason={verdict.reason}); skipping the retry pass on the same model."
@@ -320,7 +359,7 @@ def process_translation(job_data):
                     retry_res = translate_batch_llm(
                         r_chunk,
                         context_str,
-                        TRANSLATION_JSON_SCHEMA,
+                        translation_schema(),
                         request_id=request_id,
                         source_lang=source_lang,
                         target_lang=target_lang,
@@ -452,6 +491,11 @@ def process_translation(job_data):
                 "regionId": rid,
                 "translatedText": translated_text,
                 "translationFailed": (translated_text is None),
+                # Why it failed, for the Reader. "refused" means the model declined; the detail is
+                # the model's own words when it gave them. Carried only when there is no text, so a
+                # hedged refusal that still translated reports nothing to worry the user with.
+                "failureReason": (failure_reasons.get(rid) if translated_text is None else None),
+                "refusalDetail": (refusal_details.get(rid) if translated_text is None else None),
                 "translationNotes": notes,
                 "emotion": emotion,
                 "tone": tone,

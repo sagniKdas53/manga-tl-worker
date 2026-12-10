@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import os
@@ -7,7 +8,13 @@ import uuid
 
 import requests
 
-from worker.config import JUNK_REGION_MIN_CONFIDENCE, TYPESET_SFX, log_payload, logger
+from worker.config import (
+    JUNK_REGION_MIN_CONFIDENCE,
+    TL_STRUCTURED_REFUSAL,
+    TYPESET_SFX,
+    log_payload,
+    logger,
+)
 from worker.services.llm_client import (  # noqa: F401
     PROVIDER_COOLDOWNS,
     LLMClient,
@@ -62,6 +69,43 @@ TRANSLATION_JSON_SCHEMA = {
     },
     "required": ["translations"],
 }
+
+# The same schema with a declared refusal channel, used when TL_STRUCTURED_REFUSAL is on.
+#
+# Built by copy rather than written out again so the two cannot drift: the only difference is
+# meant to be these two keys. Both are optional, like the four descriptive keys already here --
+# `strict` is sent to the provider, but a schema whose `required` lists only id and translation
+# is what ships today and is accepted, so this adds nothing new to that risk.
+TRANSLATION_REFUSAL_JSON_SCHEMA = copy.deepcopy(TRANSLATION_JSON_SCHEMA)
+TRANSLATION_REFUSAL_JSON_SCHEMA["properties"]["translations"]["items"]["properties"].update(
+    {
+        "refused": {
+            "type": "boolean",
+            "description": "True only if you are declining to translate this region.",
+        },
+        "refusalReason": {
+            "type": "string",
+            "description": "If refused, your own short reason. Plain words, no policy citation.",
+        },
+    }
+)
+
+# Appended to the batch system prompt when the refusal channel is on.
+#
+# Deliberately not an invitation. It says what the field is for, that declining is a last resort,
+# and that a partial or awkward translation is preferred -- because the failure this is meant to
+# fix is a decline landing in `translation` and being typeset onto the page, not a shortage of
+# declines. It also forbids leaving `translation` holding the decline prose, which is the exact
+# shape that made these invisible.
+STRUCTURED_REFUSAL_PROMPT = """
+Declining a region:
+- Translate everything you can. Mature or crude content is expected in this medium; render it
+  plainly rather than declining. A blunt or partial translation is far more useful than none.
+- If you truly will not translate a region, set "refused": true on that region and give your own
+  short "refusalReason". Leave its "translation" as an empty string.
+- NEVER write a refusal, apology, placeholder or explanation into "translation". That text is
+  typeset onto the page as if it were the translation.
+- Refusing one region does not affect the others. Translate the rest normally."""
 
 MANGA_TRANSLATION_JSON_SYSTEM_PROMPT = """You are an expert manga translator.
 Translate the list of manga text regions into natural English.
@@ -320,6 +364,22 @@ def should_translate_region(region):
     return True
 
 
+def translation_schema():
+    """The batch schema in force. One place decides, so the two batch call sites cannot disagree."""
+    return TRANSLATION_REFUSAL_JSON_SCHEMA if TL_STRUCTURED_REFUSAL else TRANSLATION_JSON_SCHEMA
+
+
+def json_system_prompt():
+    """The batch system prompt in force, with the refusal instructions when the channel is on.
+
+    Read at call time, not import time, so flipping the flag needs no code change -- and so a
+    test can turn it on without rebuilding the module.
+    """
+    if TL_STRUCTURED_REFUSAL:
+        return MANGA_TRANSLATION_JSON_SYSTEM_PROMPT + "\n" + STRUCTURED_REFUSAL_PROMPT
+    return MANGA_TRANSLATION_JSON_SYSTEM_PROMPT
+
+
 def validate_translation_response(parsed_json):
     items = []
     if isinstance(parsed_json, dict):
@@ -350,14 +410,35 @@ def validate_translation_response(parsed_json):
             continue
         rid = item.get("id")
         translation = item.get("translation")
-        if rid and translation and isinstance(rid, str) and isinstance(translation, str) and translation.strip():
-            validated[rid] = {
-                "translatedText": translation.strip(),
-                "translationNotes": item.get("translationNotes", ""),
-                "emotion": item.get("emotion", ""),
-                "tone": item.get("tone", ""),
-                "translationScore": float(item.get("translationScore", 1.0)),
-            }
+        if not rid or not isinstance(rid, str):
+            continue
+        # A declared refusal, when TL_STRUCTURED_REFUSAL is on. It has to survive two things this
+        # function used to do to it.
+        #
+        # First, the dict below is built fresh from named keys, so anything not named here is
+        # dropped -- `refused` and `refusalReason` would never have reached the handler.
+        #
+        # Second, and worse: a refusing item carries `translation: ""`, which failed the
+        # `translation.strip()` gate and was skipped entirely. The region then had no entry at
+        # all, the handler read None for it, and `note_failure` filed it as "unavailable" -- the
+        # one reason that re-queues the whole job through RQ. A model declining one region would
+        # have bought three more attempts at the entire page.
+        refused = item.get("refused")
+        refused = refused if isinstance(refused, bool) else str(refused).strip().lower() == "true"
+        reason = item.get("refusalReason")
+        reason = reason.strip() if isinstance(reason, str) else ""
+        text = translation.strip() if isinstance(translation, str) else ""
+        if not text and not refused:
+            continue
+        validated[rid] = {
+            "translatedText": text or None,
+            "translationNotes": item.get("translationNotes", ""),
+            "emotion": item.get("emotion", ""),
+            "tone": item.get("tone", ""),
+            "translationScore": float(item.get("translationScore", 1.0) or 1.0),
+            "refused": refused,
+            "refusalReason": reason,
+        }
 
     return validated if validated else None
 
@@ -483,7 +564,7 @@ def try_cloud_ai(
         request_id=request_id or "",
         routing_strategy=routing_strategy,
     )
-    system_prompt = MANGA_TRANSLATION_JSON_SYSTEM_PROMPT if response_schema else None
+    system_prompt = json_system_prompt() if response_schema else None
     messages = [{"role": "user", "content": prompt}]
     result = client.complete(messages, system_prompt=system_prompt, response_schema=response_schema)
     if not result:
@@ -556,7 +637,7 @@ def try_cloud_ai_vision(
             }
         ]
 
-    sys_prompt = system_prompt or (MANGA_TRANSLATION_JSON_SYSTEM_PROMPT if response_schema else None)
+    sys_prompt = system_prompt or (json_system_prompt() if response_schema else None)
     result = client.complete(messages, system_prompt=sys_prompt, response_schema=response_schema)
     return result.content if result else None
 
@@ -658,7 +739,7 @@ def try_local_ai(prompt, text, response_schema=None, request_id=None):
     elif "host.docker.internal" in local_endpoint:
         endpoints_to_try.append(local_endpoint.replace("host.docker.internal", "localhost"))
 
-    default_system_pr = MANGA_TRANSLATION_JSON_SYSTEM_PROMPT if response_schema else MANGA_TRANSLATION_SYSTEM_PROMPT
+    default_system_pr = json_system_prompt() if response_schema else MANGA_TRANSLATION_SYSTEM_PROMPT
     system_pr = prompt or default_system_pr
 
     payload = {
@@ -781,8 +862,15 @@ def translate_text(
     model=None,
     context_str=None,
     start_at_fallback=False,
+    outcome=None,
 ):
     """Translate one piece of text, walking the rungs until one answers.
+
+    ``outcome`` is an optional dict the caller passes in to be told *why* nothing came back. On a
+    refusal it gets ``{"verdict": Verdict}``. The single-region path has no JSON and so no
+    declared ``refusalReason``, so a region redo has nothing else to report -- without this the
+    Reader could only say the redo produced nothing, which is the ambiguity this whole change is
+    about.
 
     ``start_at_fallback`` skips the pinned model and starts one rung down, on the same provider.
     It exists for the Element Inspector's "on the fallback model" redo: when the pinned model has
@@ -880,7 +968,7 @@ def translate_text(
                 # try_cloud_ai returns None for a refusal as well as a failure, having already
                 # logged and counted which it was, so this falls through to the next rung either
                 # way instead of re-asking the model that declined.
-                translated = try_cloud_ai(provider, api_key, user_model, prompt, request_id=request_id)
+                translated = try_cloud_ai(provider, api_key, user_model, prompt, request_id=request_id, outcome=outcome)
                 if translated:
                     cleaned = clean_translated_text(translated)
                     if is_valid_translation(text, cleaned, request_id=request_id):
@@ -891,7 +979,7 @@ def translate_text(
             if fallback:
                 fb_provider, fb_key, fb_model = fallback
                 logger.info(f"{req_prefix}Falling back to '{fb_provider}' with model '{fb_model}'...")
-                translated = try_cloud_ai(fb_provider, fb_key, fb_model, prompt, request_id=request_id)
+                translated = try_cloud_ai(fb_provider, fb_key, fb_model, prompt, request_id=request_id, outcome=outcome)
                 if translated:
                     cleaned = clean_translated_text(translated)
                     if is_valid_translation(text, cleaned, request_id=request_id):
