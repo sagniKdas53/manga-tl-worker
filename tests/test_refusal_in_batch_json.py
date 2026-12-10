@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from worker.handlers.translation import process_translation
-from worker.services.refusal import reset_refusal_counts
+from worker.services.refusal import REFUSED, Verdict, reset_refusal_counts
 
 REGION = {
     "id": "region-uuid-1",
@@ -88,6 +88,33 @@ def test_a_page_that_got_no_answer_is_still_re_queued(pipeline):
     cloud.return_value = None
     with pytest.raises(RuntimeError, match="retrying"):
         process_translation({"imageId": "image-uuid-1", "jobId": "job-1"})
+
+
+def _refuse_everything(*_args, outcome=None, **_kwargs):
+    """A model that declines the whole request: no answer, and the provider says why."""
+    if outcome is not None:
+        outcome["verdict"] = Verdict(REFUSED, "provider_stop_reason")
+    return None
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_a_page_refused_whole_is_reported_not_re_queued(pipeline, use_fallback):
+    """The whole chunk declined: there is no item to read the refusal from, only the outcome.
+
+    Filed as "unavailable" -- what an empty answer defaults to -- the page raised for a retry and
+    was refused again on every RQ attempt. With fallback off nothing else ever asks, so that was
+    the whole job's fate; with it on, the individual fallback kept the wrong reason it was handed.
+    """
+    cloud, post = pipeline
+    cloud.side_effect = _refuse_everything
+
+    process_translation({"imageId": "image-uuid-1", "jobId": "job-1", "useFallbackModels": use_fallback})
+
+    assert post.called, "the callback must be posted rather than the job re-queued"
+    entry = post.call_args[1]["json"]["translations"][0]
+    assert entry["translatedText"] is None
+    assert entry["translationFailed"] is True
+    assert entry["failureReason"] == "refused"
 
 
 def test_an_unreadable_item_is_not_re_queued_either(pipeline):

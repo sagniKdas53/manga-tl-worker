@@ -121,6 +121,10 @@ _TASK_VERB = (
     r"(?:translat(?:e|ing|ion)|render(?:ing)?|transcrib(?:e|ing)|provid(?:e|ing)|"
     r"assist(?:ing)?(?:\s+with)?|compl(?:y|ying)(?:\s+with)?|reproduc(?:e|ing)|"
     r"generat(?:e|ing)|produc(?:e|ing)|process(?:ing)?|fulfil(?:l|ling)?|"
+    # "help" only as "help (you) with", and like every verb here only with the work as its object:
+    # "I can't help with this request." is the commonest refusal of all, while "I can't help it",
+    # "I can't help but laugh" and "I can't help with the chores" are how dialogue says it.
+    r"help(?:ing)?(?:\s+you)?\s+with|"
     # QA declines the *review*, not the translation, so its vocabulary is its own. These verbs
     # are safe to list because "I can't review this page" is not a line anyone letters into a
     # speech balloon, whereas "check" is -- and is left out for that reason.
