@@ -148,3 +148,51 @@ def test_a_usable_answer_is_never_counted():
     reset_refusal_counts()
     record_refusal_outcome("openai", "m1", Verdict("ok"), stage="translate_batch")
     assert refusal_counts() == []
+
+
+@patch("worker.services.translation.try_cloud_ai")
+def test_the_final_fallback_is_not_asked_twice(mock_cloud):
+    """With pinned `m1`, model list `[m2]` and TL_FALLBACK_MODEL `m2`, the rung loop asks m2 and
+    the fallback used to ask it again -- the same prompt, billed twice, after it had declined."""
+    regions = [{"id": "1", "text": "こんにちは"}]
+    asked = []
+
+    def record(provider, key, model, *_args, **kwargs):
+        asked.append(model)
+        return None
+
+    mock_cloud.side_effect = record
+    with (
+        patch("worker.config.TL_CONFIG") as tl,
+        patch("worker.config.TL_FALLBACK_MODEL", "m2"),
+        patch("worker.services.translation.is_provider_auth_parked", return_value=False),
+    ):
+        tl.provider = "openai"
+        tl.resolve_key.return_value = "key"
+        tl.llm_model = "m1"
+        tl.llm_model_list = ["m2"]
+        translate_batch_llm(regions, llm_model="m1")
+    assert asked == ["m1", "m2"]
+
+
+@patch("worker.services.translation.try_cloud_ai")
+def test_a_fallback_not_yet_tried_is_still_asked(mock_cloud):
+    regions = [{"id": "1", "text": "こんにちは"}]
+    asked = []
+
+    def record(provider, key, model, *_args, **kwargs):
+        asked.append(model)
+        return None
+
+    mock_cloud.side_effect = record
+    with (
+        patch("worker.config.TL_CONFIG") as tl,
+        patch("worker.config.TL_FALLBACK_MODEL", "m3"),
+        patch("worker.services.translation.is_provider_auth_parked", return_value=False),
+    ):
+        tl.provider = "openai"
+        tl.resolve_key.return_value = "key"
+        tl.llm_model = "m1"
+        tl.llm_model_list = ["m2"]
+        translate_batch_llm(regions, llm_model="m1")
+    assert asked == ["m1", "m2", "m3"]

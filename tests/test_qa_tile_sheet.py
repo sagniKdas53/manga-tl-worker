@@ -405,3 +405,32 @@ def test_skipped_regions_leave_every_list_downstream():
     assert accounting["qaSkipped"] == skipped
     assert accounting["qaResponseIntegrity"]["errors"] == ["missing verdict for r1"]
     assert "qaSkipped" not in qa._qa_accounting({}, [], targets, judged=False)
+
+
+# `_drop_agreeing_feedback`: one note repeated over most of the page is a blanket refusal; the
+# same note on a few regions is QA doing its job.
+
+
+def _verdicts(failed, passed, note="Honorifics are inconsistent with earlier pages."):
+    results, regions = [], []
+    for i in range(failed + passed):
+        regions.append({"id": f"r{i}", "text": f"源{i}"})
+        status = "failed" if i < failed else "passed"
+        results.append({"regionId": f"r{i}", "qaStatus": status, "qaFeedback": note if status == "failed" else ""})
+    return results, regions
+
+
+def test_a_shared_note_on_a_few_regions_is_kept():
+    import worker.handlers.qa as qa
+
+    results, regions = _verdicts(failed=3, passed=7)
+    kept = qa._drop_agreeing_feedback(results, regions)
+    assert len(kept) == 10, "three real failures on a ten-region page are QA doing its job"
+
+
+def test_a_shared_note_on_most_of_the_page_is_dropped():
+    import worker.handlers.qa as qa
+
+    results, regions = _verdicts(failed=8, passed=2)
+    kept = qa._drop_agreeing_feedback(results, regions)
+    assert [r["regionId"] for r in kept] == ["r8", "r9"], "the blanket note goes, the passes stay"

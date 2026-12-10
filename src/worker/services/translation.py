@@ -1203,7 +1203,12 @@ Input:
             # Models to try next, all on the pinned provider. TL_LLM_MODEL_LIST was parsed into
             # ModelConfig and only ever read by OCR, so a deployment that listed three
             # translation models used one of them.
+            # Every (provider, model) asked so far, so the final fallback is not asked a second
+            # time when it is also one of the rungs -- after a refusal, a repeat of the same prompt
+            # to the same model is a billed call that cannot answer differently.
+            attempted = {(provider, user_model)}
             for rung in _batch_rungs(provider, user_model, use_fallback_models):
+                attempted.add((provider, rung))
                 logger.info(f"{req_prefix}Batch: Trying rung '{rung}' on '{provider}'...")
                 res = try_cloud_ai(
                     provider,
@@ -1223,6 +1228,11 @@ Input:
             fallback = resolve_fallback_target(
                 provider, user_model, api_key, use_fallback_models, f"{req_prefix}Batch: "
             )
+            if fallback and (fallback[0], fallback[2]) in attempted:
+                logger.info(
+                    f"{req_prefix}Batch: fallback '{fallback[2]}' was already tried as a rung; not asking it again."
+                )
+                fallback = None
             if fallback:
                 fb_provider, fb_key, fb_model = fallback
                 logger.info(f"{req_prefix}Batch: Falling back to '{fb_provider}' with model '{fb_model}'...")

@@ -495,7 +495,11 @@ def _drop_agreeing_feedback(results, ocr_regions, label="LLM"):
         (r.get("regionId"), source_by_id.get(str(r.get("regionId")), ""), (r.get("qaFeedback") or ""))
         for r in actionable
     ]
-    suspicious = set(agreeing_outputs(pairs, min_items=max(3, (len(actionable) * 2 + 2) // 3)))
+    # "Most of the page" is measured against every verdict returned, passes included. Measured
+    # against the actionable verdicts alone, three real failures sharing one note on a ten-region
+    # page were three out of three -- "all of them" -- and were dropped as a refusal.
+    returned = sum(1 for r in results if isinstance(r, dict))
+    suspicious = set(agreeing_outputs(pairs, min_items=max(3, (returned * 2 + 2) // 3)))
     if not suspicious:
         return results
     logger.warning(
