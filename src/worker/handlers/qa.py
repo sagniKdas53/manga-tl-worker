@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
 import requests
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from worker.config import (
     CALLBACK_URL,
@@ -1374,6 +1374,38 @@ You MUST return a JSON object containing a "results" key with an array of object
         raise
 
 
+def _page_shown(original, regions, margin):
+    """The share of the original page the crops cover, counted once per pixel.
+
+    Overlapping boxes must not inflate this, so it rasterises the union into a mask rather than
+    summing areas. Near 100% means the sheet is the page with its gutters cut out, and carries
+    very nearly as much of the artwork as the composite does.
+    """
+    mask = Image.new("L", original.size, 0)
+    draw = ImageDraw.Draw(mask)
+    for region in regions:
+        try:
+            x = int(region["bboxX"])
+            y = int(region["bboxY"])
+            w = int(region["bboxW"])
+            h = int(region["bboxH"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        draw.rectangle(
+            [
+                max(0, x - margin),
+                max(0, y - margin),
+                min(original.width, x + w + margin),
+                min(original.height, y + h + margin),
+            ],
+            fill=255,
+        )
+    total = original.width * original.height
+    return (mask.histogram()[255] / total) if total else 0.0
+
+
 def _asked_about(qa_regions, uncertain_regions):
     """Every region the vision prompt will ask about, in order, deduplicated by id.
 
@@ -1423,10 +1455,17 @@ def _maybe_tile(original, rendered, qa_regions, uncertain_regions, label_by_uuid
             "could be tiled; sending the page rather than asking about a region it cannot show."
         )
         return page_base64, False
+    # Logged, not enforced. The sheet's point is to put less of the page in frame, and how much
+    # less is what the A/B has to measure -- a threshold picked here would be a guess wearing the
+    # clothes of a measurement. `page_shown` is the share of the original page the crops cover,
+    # counted once per pixel so overlapping boxes do not inflate it; near 100% means the sheet is
+    # the page with the gutters cut out and is unlikely to be declined any less often.
     logger.info(
         f"[QA] Vision QA on a tile sheet: {len(tiled_labels)} region(s), "
-        f"{sheet.width}x{sheet.height} instead of the {original.width + rendered.width}x"
-        f"{max(original.height, rendered.height)} page composite"
+        f"{sheet.width}x{sheet.height} ({sheet.width * sheet.height / 1e6:.2f} MP) instead of the "
+        f"{original.width + rendered.width}x{max(original.height, rendered.height)} "
+        f"({(original.width + rendered.width) * max(original.height, rendered.height) / 1e6:.2f} MP) "
+        f"page composite; page_shown={_page_shown(original, regions, QA_VLM_TILE_MARGIN):.0%}"
     )
     buf = io.BytesIO()
     sheet.save(buf, format="JPEG", quality=85)
@@ -1441,22 +1480,28 @@ def _tile_sheet(original, rendered, regions, label_by_uuid, margin):
     visible. Rows are labelled with the number the Reader shows, which is what the prompt and the
     verdicts use, so the model never has to be told where a region is -- it is looking at it.
 
-    The point is how much *less* of the page this is. The composite it replaces is the only
-    transmission in the pipeline that carries a complete plate; this carries the bubbles and a
-    border around them. It is also the only form in which a page that is refused whole can still
-    be judged at all.
-
     ``label_by_uuid`` maps region uuid to that number. A region it cannot label is dropped: an
     unlabelled row is one whose verdict could not be matched back to a region, which is worse
     than not sending it. Hand this the reverse map and every row drops, so the caller falls back
-    to the page and says so, instead of asking for verdicts on a sheet of anonymous crops.
+    to the page and says so, instead of asking for verdicts on anonymous crops.
+
+    Rows pack into columns, each column bounded by the original page's height. A single column
+    was measured at 670x6385 for a 30-region page -- as many pixels as the composite it replaces,
+    and with a long edge four times the page's own. Providers cap the long edge (around 1568 px),
+    so that strip came back downscaled to the point where an 11 px label was under 3 px tall and
+    the model could not read the numbers its verdicts had to cite. Columns keep the long edge near
+    the page's, which is the size the composite already ships at today.
 
     Returns ``(image, labels_in_order)`` or ``(None, [])`` when no region has a usable, labelled
     box.
     """
-    label_width = 46
     gap = 8
-    rows = []
+    # Label gutter and glyph size scale together, so the numbers survive a provider's downscale.
+    label_px = 28
+    label_width = 52
+    divider_shade = (160, 160, 160)
+
+    cells = []
     for region in regions:
         try:
             x = int(region["bboxX"])
@@ -1475,37 +1520,60 @@ def _tile_sheet(original, rendered, regions, label_by_uuid, margin):
         )
         if box[2] <= box[0] or box[3] <= box[1]:
             continue
+        label = label_by_uuid.get(str(region.get("id")))
+        if label is None:
+            continue
         left = original.crop(box)
         # The render is the same page at the same size, so the same box is the same region. When a
         # renderer has produced a different canvas, fall back to a blank of the right shape rather
         # than cropping somewhere arbitrary and inviting a verdict about the wrong bubble.
         right = rendered.crop(box) if rendered.size == original.size else Image.new("RGB", left.size, (255, 255, 255))
-        label = label_by_uuid.get(str(region.get("id")))
-        if label is None:
-            continue
-        rows.append((str(label), left, right))
+        cells.append((str(label), left, right))
 
-    if not rows:
+    if not cells:
         return None, []
 
-    width = label_width + max(left.width + gap + right.width for _, left, right in rows) + gap
-    height = sum(max(left.height, right.height) + gap for _, left, right in rows) + gap
-    sheet = Image.new("RGB", (width, height), (235, 235, 235))
+    # Pack top-to-bottom into columns no taller than the page, so the sheet's long edge stays in
+    # the range the composite already uses. One cell taller than the page still gets its own
+    # column rather than being dropped.
+    column_limit = max(original.height, max(max(c[1].height, c[2].height) + gap for c in cells))
+    columns = [[]]
+    used = gap
+    for cell in cells:
+        row_height = max(cell[1].height, cell[2].height) + gap
+        if columns[-1] and used + row_height > column_limit:
+            columns.append([])
+            used = gap
+        columns[-1].append(cell)
+        used += row_height
+
+    column_widths = [label_width + max(c[1].width + gap + c[2].width for c in col) + gap for col in columns]
+    column_heights = [sum(max(c[1].height, c[2].height) + gap for c in col) + gap for col in columns]
+    sheet = Image.new("RGB", (sum(column_widths), max(column_heights)), (235, 235, 235))
     draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.load_default(size=label_px)
+    except TypeError:  # pragma: no cover - Pillow older than 10.1
+        font = ImageFont.load_default()
+
     labels = []
-    offset = gap
-    for label, left, right in rows:
-        sheet.paste(left, (label_width, offset))
-        sheet.paste(right, (label_width + left.width + gap, offset))
-        draw.text((6, offset + 4), str(label), fill=(0, 0, 0))
-        # A hairline between the pair, so a wide crop is not read as one picture.
-        divider = label_width + left.width + gap // 2
-        draw.line(
-            [(divider, offset), (divider, offset + max(left.height, right.height))],
-            fill=(160, 160, 160),
-        )
-        labels.append(str(label))
-        offset += max(left.height, right.height) + gap
+    left_edge = 0
+    for col, col_width in zip(columns, column_widths, strict=True):
+        offset = gap
+        for label, left, right in col:
+            row_height = max(left.height, right.height)
+            sheet.paste(left, (left_edge + label_width, offset))
+            sheet.paste(right, (left_edge + label_width + left.width + gap, offset))
+            draw.text((left_edge + 6, offset + 4), label, fill=(0, 0, 0), font=font)
+            # A hairline between the pair, so a wide crop is not read as one picture.
+            divider = left_edge + label_width + left.width + gap // 2
+            draw.line([(divider, offset), (divider, offset + row_height)], fill=divider_shade)
+            labels.append(label)
+            offset += row_height + gap
+        left_edge += col_width
+        if left_edge < sheet.width:
+            # And one between columns, so a column break is not read as a row.
+            draw.line([(left_edge - 1, 0), (left_edge - 1, sheet.height)], fill=divider_shade)
     return sheet, labels
 
 

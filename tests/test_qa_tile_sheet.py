@@ -8,6 +8,8 @@ What these pin is the geometry and the honesty of the prompt, not a refusal rate
 sheet is refused less often is a measurement, and the flag stays off until it has been taken.
 """
 
+import inspect
+
 from PIL import Image
 
 from worker.handlers.qa import _tile_sheet, _vlm_qa_prompt
@@ -265,3 +267,62 @@ def test_the_tiled_prompt_does_not_claim_the_sheet_shows_only_what_it_asks_about
     prompt = _vlm_qa_prompt(targets, [], {"r1": "1"}, tiled=True)
     assert "may show rows you are not asked about" in prompt
     assert "only the regions listed below, not the whole page" not in prompt
+
+
+def test_rows_pack_into_columns_so_the_long_edge_stays_near_the_page():
+    """A single column measured 670x6385 for a 30-region page: as many pixels as the composite
+    and a long edge four times the page's own. Providers cap the long edge, so that strip came
+    back downscaled far enough that the labels the verdicts must cite were unreadable."""
+    page = (1200, 1800)
+    original = Image.new("RGB", page, (255, 255, 255))
+    regions, labels = [], {}
+    for i in range(30):
+        regions.append({"id": f"r{i}", "bboxX": 40, "bboxY": 40 + (i * 50) % 1600, "bboxW": 200, "bboxH": 150})
+        labels[f"r{i}"] = str(i + 1)
+
+    sheet, tiled = _tile_sheet(original, original, regions, labels, 24)
+    assert sheet is not None
+    assert len(tiled) == 30
+    assert sheet.height <= page[1] + 200, f"a {sheet.width}x{sheet.height} strip gets downscaled"
+    assert sheet.width > sheet.height / 4, "one tall column is what the packing exists to avoid"
+
+
+def test_a_region_taller_than_the_page_still_gets_a_row():
+    """The column bound must not drop a cell it cannot fit."""
+    original = Image.new("RGB", (200, 200), (255, 255, 255))
+    tall = [{"id": "r1", "bboxX": 0, "bboxY": 0, "bboxW": 200, "bboxH": 200}]
+    sheet, tiled = _tile_sheet(original, original, tall, {"r1": "1"}, 40)
+    assert sheet is not None
+    assert tiled == ["1"]
+
+
+def test_labels_are_drawn_large_enough_to_survive_a_downscale():
+    """At the old fixed 11 px a 30-region sheet's labels came back under 3 px tall."""
+    import worker.handlers.qa as qa
+
+    src = inspect.getsource(qa._tile_sheet)
+    assert "load_default(size=label_px)" in src
+    assert "label_px = 28" in src
+
+
+def test_page_shown_counts_overlapping_boxes_once():
+    """Summed areas would exceed the page and read as more coverage than there is."""
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", (100, 100), (255, 255, 255))
+    same = [
+        {"id": "a", "bboxX": 0, "bboxY": 0, "bboxW": 50, "bboxH": 50},
+        {"id": "b", "bboxX": 0, "bboxY": 0, "bboxW": 50, "bboxH": 50},
+        {"id": "c", "bboxX": 0, "bboxY": 0, "bboxW": 50, "bboxH": 50},
+    ]
+    shown = qa._page_shown(original, same, 0)
+    assert 0.2 < shown < 0.3, f"three copies of a quarter-page box cover a quarter, got {shown}"
+
+
+def test_page_shown_is_one_when_the_crops_cover_everything():
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", (100, 100), (255, 255, 255))
+    whole = [{"id": "a", "bboxX": 0, "bboxY": 0, "bboxW": 100, "bboxH": 100}]
+    assert qa._page_shown(original, whole, 0) == 1.0
+    assert qa._page_shown(original, [], 0) == 0.0
