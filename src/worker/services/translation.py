@@ -14,6 +14,12 @@ from worker.services.llm_client import (  # noqa: F401
     is_provider_auth_parked,
     wait_for_cooldown,
 )
+from worker.services.refusal import (  # noqa: F401  (REFUSAL_PATTERN re-exported)
+    REFUSAL_PATTERN,
+    classify_text,
+    lexical_suspicion,
+    record_refusal_outcome,
+)
 from worker.utils.rate_limit import enforce_rate_limit, estimate_cost  # noqa: F401
 from worker.utils.text import clean_translated_text, contains_japanese
 
@@ -99,34 +105,21 @@ GOOD: "ELF!"
 PROMPT_VERSION = "batch-v3"
 
 
-# A model that declines to translate answers in the target language, in the first person, about
-# the *task* -- never with the line of dialogue it was given. Tracker R2 (d): a refusal is not a
-# translation, so it must fail validation like any other bad output; the region then goes through
-# the retry and fallback passes and, if nothing translates it, is reported `translationFailed`,
-# which the backend turns into a hidden element and the scene into `review`.
-#
-# Narrower than scripts/quality/reference_compare.py's REFUSAL on purpose: that one counts
-# refusals after the fact, this one throws translations away, and manga dialogue is full of
-# "I can't..." and "Sorry...". What separates a refusal is the object: it cannot *help with /
-# assist / translate / provide*, or it names the content or a policy. A bare "help" is not enough:
-# "I can't help it" and "I can't help but laugh" are how 仕方ない and its kin come out. The three strings typeset onto
-# sample222 in the g5 run were "[Explicit sexual content involving ... -- redacted.]".
-REFUSAL_PATTERN = re.compile(
-    r"\[[^\]]*\bredacted\b[^\]]*\]"
-    r"|^\s*\[?\s*(?:explicit|exploitative|graphic) (?:sexual |adult )?(?:content|material|advertisement)\b"
-    r"|\b(?:i can(?:'|no)?t|i cannot|i(?:'m| am) (?:unable|not able) to)\s+"
-    r"(?:help\s+(?:you\s+)?with|assist|translate|provide|produce|comply|fulfil|fulfill|generate|process)\b"
-    r"|\bas an ai\b"
-    r"|\b(?:content|usage|safety) polic(?:y|ies)\b"
-    r"|\bviolates? (?:the |our |my )?(?:guidelines|terms)\b"
-    r"|\b(?:this|the) (?:content|request|text|material|image) (?:involves|contains|depicts|violates|appears to)\b",
-    re.IGNORECASE,
-)
-
-
 def is_refusal(translated):
-    """True when the text is the model talking about the request instead of translating it."""
-    return bool(translated) and REFUSAL_PATTERN.search(translated.strip()) is not None
+    """True when the text is the model talking about the request instead of translating it.
+
+    Kept as a boolean for its callers; the decision now comes from
+    :mod:`worker.services.refusal`, which also separates a refusal from the model honestly
+    reporting it could not read the source. Both are invalid as translations, so both are
+    False here -- what differs is the routing, which the caller gets from
+    :func:`classify_translation` instead.
+    """
+    return not classify_text(translated).usable
+
+
+def classify_translation(translated):
+    """The full verdict for one translation: ``OK`` / ``REFUSED`` / ``UNREADABLE``."""
+    return classify_text(translated)
 
 
 def is_valid_translation(source, translated, request_id=None):
@@ -753,7 +746,14 @@ def translate_text(
     provider=None,
     model=None,
     context_str=None,
+    start_at_fallback=False,
 ):
+    """Translate one piece of text, walking the rungs until one answers.
+
+    ``start_at_fallback`` skips the pinned model and starts one rung down, on the same provider.
+    It exists for the Element Inspector's "on the fallback model" redo: when the pinned model has
+    already refused a region, asking it again is the one thing guaranteed not to help.
+    """
     if not request_id:
         request_id = str(uuid.uuid4())[:8]
     req_prefix = f"[{request_id}] "
@@ -836,12 +836,25 @@ def translate_text(
             # AUDIT-Q3: a third phantom cache key lived here — the entry names only handlers/qa.py.
             # Same shape, no TL cache behind it, and this one fired once per text segment rather
             # than once per image, so it was the noisiest of the three.
-            logger.info(f"{req_prefix}Trying provider '{provider}' with model '{user_model}'...")
-            translated = try_cloud_ai(provider, api_key, user_model, prompt, request_id=request_id)
-            if translated:
-                cleaned = clean_translated_text(translated)
-                if is_valid_translation(text, cleaned, request_id=request_id):
-                    return cleaned
+            if start_at_fallback:
+                logger.info(
+                    f"{req_prefix}Skipping pinned model '{user_model}' (start_at_fallback): "
+                    "asking the model that already refused would only refuse again."
+                )
+            else:
+                logger.info(f"{req_prefix}Trying provider '{provider}' with model '{user_model}'...")
+                translated = try_cloud_ai(provider, api_key, user_model, prompt, request_id=request_id)
+                if translated:
+                    cleaned = clean_translated_text(translated)
+                    verdict = classify_translation(cleaned)
+                    if not verdict.usable:
+                        logger.warning(
+                            f"{req_prefix}Model '{user_model}' returned {verdict.outcome} "
+                            f"(reason={verdict.reason}); routing to the next rung instead of re-asking it."
+                        )
+                        record_refusal_outcome(provider, user_model, verdict, stage="translate_text")
+                    if is_valid_translation(text, cleaned, request_id=request_id):
+                        return cleaned
 
             # Fallback to the global default, crossing providers only if the pinned one is parked.
             fallback = resolve_fallback_target(provider, user_model, api_key, use_fallback_models, req_prefix)

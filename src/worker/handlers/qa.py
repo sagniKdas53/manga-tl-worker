@@ -25,6 +25,12 @@ from worker.config import (
     redis_client,
 )
 from worker.provider_config import get_config_loader
+from worker.services.refusal import (
+    agreeing_outputs,
+    classify_structured,
+    classify_text,
+    record_refusal_outcome,
+)
 from worker.services.region_policy import select_region_action
 from worker.services.translation import (
     try_cloud_ai,
@@ -278,6 +284,50 @@ def _unique_by_region(items):
     return [item for item in items if isinstance(item, dict) and counts.get(item.get("regionId")) == 1]
 
 
+def _qa_llm_model_chain(job_data, provider):
+    """Models to try for text-only QA, in order. The mirror of :func:`_qa_vlm_model_chain`.
+
+    ``QA_LLM_MODEL_LIST`` was parsed into ``QA_CONFIG.llm_model_list`` and then read by nobody:
+    text QA's only fallback was "the global default, if it differs", so a deployment that listed
+    three QA models used one.
+    """
+    primary = job_data.get("qaLlmModel") or QA_CONFIG.llm_model or ""
+    chain = [primary]
+    if job_data.get("useFallbackModels", True) and QA_CONFIG.provider == provider:
+        chain += [m for m in (QA_CONFIG.llm_model, *getattr(QA_CONFIG, "llm_model_list", [])) if m]
+    seen = set()
+    return [m for m in chain if not (m in seen or seen.add(m))]
+
+
+def _walk_qa_chain(chain, ask, *, label, provider, expect_json=True):
+    """Ask each model in the chain until one answers usefully. Returns (response, model).
+
+    The point of walking rather than retrying: a refusal was indistinguishable from a clean
+    answer here, because both branches only tested ``if not qa_response``. Refusal prose is
+    truthy, so the model that declined the page was never replaced -- and on a 400 the same
+    model was simply asked again.
+
+    A refusal moves to the next rung. It never crosses to another provider: the pinned provider
+    is a deliberate choice, and a refusal is not a reason to overrule it.
+    """
+    for model in chain:
+        response = ask(model)
+        if not response:
+            logger.warning(
+                f"[QA] {label} model '{model or 'provider default'}' returned nothing; trying the next rung."
+            )
+            continue
+        verdict = classify_structured({}, expected_json=expect_json, content=response)
+        if verdict.usable:
+            return response, model
+        record_refusal_outcome(provider, model, verdict, stage=f"qa_{label.lower()}")
+        logger.warning(
+            f"[QA] {label} model '{model or 'provider default'}' returned {verdict.outcome} "
+            f"(reason={verdict.reason}); routing to the next rung rather than asking it again."
+        )
+    return None, None
+
+
 def _qa_vlm_model_chain(job_data, provider):
     """Models to try, in order: the page's configured model, then the deployment's fallbacks.
 
@@ -396,6 +446,49 @@ def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_res
     return accounting
 
 
+def _verdict_refusal(result):
+    """Why this QA verdict looks like the model declining, or "" when it looks like a verdict.
+
+    Checks every field the backend would act on, not just the corrected text: a refusal in
+    `qaFeedback` alone still routes a re-translation, and `correctedSourceText` is written
+    straight over the region's source text.
+    """
+    for field, value in (
+        ("directFix.correctedText", (result.get("directFix") or {}).get("correctedText")),
+        ("escalation.correctedSourceText", (result.get("escalation") or {}).get("correctedSourceText")),
+        ("qaFeedback", result.get("qaFeedback")),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            continue
+        verdict = classify_text(value)
+        if not verdict.usable:
+            return f"{field}:{verdict.outcome}/{verdict.reason}"
+    return ""
+
+
+def _drop_agreeing_feedback(results, label="LLM"):
+    """Drop verdicts whose feedback is one sentence repeated across unrelated regions.
+
+    An in-JSON refusal often comes back as the same note on every region. That is
+    phrasing-independent, so it catches wordings no pattern lists -- but a page can legitimately
+    carry the same short note twice, which is what the length and count floors in
+    `agreeing_outputs` are for.
+    """
+    pairs = [
+        (r.get("regionId"), r.get("regionId"), (r.get("qaFeedback") or ""))
+        for r in results
+        if isinstance(r, dict) and r.get("qaStatus") in ("failed", "direct_fix")
+    ]
+    suspicious = set(agreeing_outputs(pairs))
+    if not suspicious:
+        return results
+    logger.warning(
+        f"[QA] {len(suspicious)} {label} verdict(s) share one identical feedback string across "
+        "unrelated regions — the shape of an in-JSON refusal; dropping them rather than acting on them."
+    )
+    return [r for r in results if r.get("regionId") not in suspicious]
+
+
 def _sanitize_qa_results(results, ocr_regions, label="LLM"):
     """
     Keep only results that actually identify a region we asked about.
@@ -426,6 +519,22 @@ def _sanitize_qa_results(results, ocr_regions, label="LLM"):
         if r.get("qaStatus") not in VALID_QA_STATUSES:
             discarded.append(f"bad qaStatus {r.get('qaStatus')!r} for {region_id}")
             continue
+        # A refusal-shaped verdict is *no verdict*, never a failing one.
+        #
+        # This function validated structure and never content, so a QA model that declined the
+        # page could still steer it: a `directFix.correctedText` that was a refusal got written
+        # into layer_elements.text and ocr_regions.translated_text (apply_direct_fix), and from
+        # there into the next page's "Previous Page Dialogue". A bare `failed` sets needs_retry,
+        # which re-runs page translation -- so QA deciding it would not look at a page was enough
+        # to put a correct line through the whole ladder again.
+        #
+        # Dropping the result is the conservative move in both directions: the backend reads an
+        # absent verdict as "QA did not run" rather than as a pass, so nothing is overwritten,
+        # hidden or re-translated on the strength of a refusal.
+        refusal = _verdict_refusal(r)
+        if refusal:
+            discarded.append(f"refusal-shaped verdict for {region_id} ({refusal})")
+            continue
         kept.append(r)
 
     if discarded:
@@ -443,6 +552,8 @@ def _sanitize_qa_results(results, ocr_regions, label="LLM"):
 
     # A `failed` verdict with no escalation gives the backend nothing to act on, so it falls back
     # to re-translating the same source text. Surface it; the schema now requires the object.
+    kept = _drop_agreeing_feedback(kept, label=label)
+
     unactionable = [r["regionId"] for r in kept if r.get("qaStatus") == "failed" and not r.get("escalation")]
     if unactionable:
         logger.error(
@@ -725,22 +836,15 @@ You MUST return a JSON object containing a "results" key with an array of object
         # then thrown away. There is no QA cache, so the line reported a 0% hit rate on nothing.
         return _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy)
 
-    # Try preferred provider/models
+    # Try the configured model, then the deployment's fallbacks, stopping at the first usable
+    # answer. A refusal advances a rung; it is not retried on the model that gave it.
     if provider:
-        user_model = job_data.get("qaLlmModel") or QA_CONFIG.llm_model
-        qa_response = attempt_llm(provider, user_model)
-
-        if not qa_response:
-            use_fallback_models = job_data.get("useFallbackModels", True)
-            if use_fallback_models:
-                # Fallback to global default model
-                global_model = QA_CONFIG.llm_model
-                global_provider = QA_CONFIG.provider
-                if global_provider == provider and global_model and global_model != user_model:
-                    logger.warning(f"[QA] Falling back to global default model '{global_model}'...")
-                    qa_response = attempt_llm(provider, global_model)
-                else:
-                    logger.warning("[QA] No fallback applied (global provider different or model identical).")
+        qa_response, _llm_model_used = _walk_qa_chain(
+            _qa_llm_model_chain(job_data, provider),
+            lambda model: attempt_llm(provider, model),
+            label="LLM",
+            provider=provider,
+        )
 
     local_llm_model = os.environ.get("LOCAL_LLM_MODEL", "").strip()
     disable_local = os.environ.get("DISABLE_LOCAL_LLM", "").strip().lower() in (
@@ -900,20 +1004,15 @@ You MUST return a JSON object containing a "results" key with an array of object
             QA_VLM_JSON_SCHEMA,
         )
 
+    # The same ladder the VLM-only mode walks (_qa_vlm_model_chain), which hybrid could not
+    # reach: its fallback was a single "global default if it differs", gated on a falsy response.
     if provider:
-        user_model = job_data.get("qaVlmModel") or QA_CONFIG.vlm_model
-        qa_response_vlm = attempt_vlm(provider, user_model)
-
-        if not qa_response_vlm:
-            use_fallback_models = job_data.get("useFallbackModels", True)
-            if use_fallback_models:
-                global_model = QA_CONFIG.vlm_model
-                global_provider = QA_CONFIG.provider
-                if global_provider == provider and global_model and global_model != user_model:
-                    logger.warning(f"[QA] Falling back to global default VLM model '{global_model}'...")
-                    qa_response_vlm = attempt_vlm(provider, global_model)
-                else:
-                    logger.warning("[QA] No fallback applied (global provider different or model identical).")
+        qa_response_vlm, _vlm_model_used = _walk_qa_chain(
+            _qa_vlm_model_chain(job_data, provider),
+            lambda model: attempt_vlm(provider, model),
+            label="VLM",
+            provider=provider,
+        )
 
     local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
 

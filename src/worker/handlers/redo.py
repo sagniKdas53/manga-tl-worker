@@ -19,6 +19,15 @@ _PAGE_CONTEXT_CHARS = 200
 _NOT_DIALOGUE = {"reject_sfx", "rejected"}
 
 
+def _truthy(value):
+    """A flag that may arrive as a JSON bool or as a query-string string."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
 def page_context_for_region(image_info, region_id):
     """What a single region's retranslation should know about its page.
 
@@ -127,7 +136,7 @@ def process_region_redo(job_data):
 
     # jobId travels with the callback so the cost row it produces can be tied back to the job that
     # spent it, the way every other callback's can. The region route has only the region id to go on.
-    callback_payload = {}
+    callback_payload = {"redoType": redo_type}
     if job_data.get("jobId"):
         callback_payload["jobId"] = job_data["jobId"]
 
@@ -165,16 +174,44 @@ def process_region_redo(job_data):
         try:
             text = region["text"]
             lang = region["detectedLanguage"]
+            # Two switches the Element Inspector can set per redo. "Bare" sends the region's own
+            # source text and the instruction, nothing else -- no page manifest, no series
+            # metadata, no sibling lines -- which is the cheapest test of whether the breadth of
+            # the prompt is what a model is objecting to.
+            bare_context = _truthy(job_data.get("bareContext"))
+            # `useFallbackModels` was ignored here, so a region redo always ran with the fallback
+            # ladder on even when the chapter had it switched off.
+            use_fallback_models = job_data.get("useFallbackModels", True)
+            if use_fallback_models is None:
+                use_fallback_models = True
+            # `targetLanguage` was ignored too, so a series targeting anything but English was
+            # redone into English.
+            target_lang = job_data.get("targetLanguage") or "en"
+            context_str = None if bare_context else page_context_for_region(image_info, region_id)
+            logger.info(
+                f"{req_prefix}Redo Translation options: bare_context={bare_context} "
+                f"use_fallback_models={use_fallback_models} target_lang={target_lang} "
+                f"start_at_fallback={_truthy(job_data.get('startAtFallback'))}"
+            )
             translated = translate_text(
                 text,
                 source_lang=lang,
+                target_lang=target_lang,
                 request_id=request_id,
+                use_fallback_models=bool(use_fallback_models),
                 provider=job_data.get("tlProvider"),
                 model=job_data.get("tlModel"),
-                context_str=page_context_for_region(image_info, region_id),
+                context_str=context_str,
+                start_at_fallback=_truthy(job_data.get("startAtFallback")),
             )
-            callback_payload["translatedText"] = translated
-            callback_payload["translationFailed"] = translated is None
+            # Only report text when there is text. The backend keeps the region's previous
+            # translation when a redo produced nothing, and it needs `redoType` to know which
+            # job this callback belongs to without inferring it from the payload's shape.
+            if translated is not None and str(translated).strip():
+                callback_payload["translatedText"] = translated
+                callback_payload["translationFailed"] = False
+            else:
+                callback_payload["translationFailed"] = True
             logger.info(f"{req_prefix}Redo Translation result: '{translated}' (failed={translated is None})")
         except Exception as e:
             logger.error(f"{req_prefix}Redo Translation failed: {e}")
