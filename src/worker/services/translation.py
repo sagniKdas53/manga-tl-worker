@@ -15,7 +15,11 @@ from worker.services.llm_client import (  # noqa: F401
     wait_for_cooldown,
 )
 from worker.services.refusal import (  # noqa: F401  (REFUSAL_PATTERN re-exported)
+    OK,
     REFUSAL_PATTERN,
+    REFUSED,
+    Verdict,
+    classify_structured,
     classify_text,
     lexical_suspicion,
     record_refusal_outcome,
@@ -459,8 +463,19 @@ def try_cloud_ai(
     response_schema=None,
     request_id=None,
     routing_strategy=None,
+    outcome=None,
 ):
-    """Cloud LLM text completion."""
+    """Cloud LLM text completion. Returns the content, or None when there is no usable answer.
+
+    A refusal counts as "no usable answer" and returns None. It used to return the refusal prose,
+    which is truthy -- so every caller that walks a ladder by testing the result stopped on the
+    one rung guaranteed not to work, and the retry pass re-asked the model that had just declined.
+
+    Pass a dict as ``outcome`` to learn which kind of nothing this was: it gets a ``"verdict"``
+    key whose :class:`~worker.services.refusal.Verdict` distinguishes a refusal from a transient
+    provider failure. Without it the caller simply sees None and retries, which is the old
+    behaviour and the right one for a timeout.
+    """
     client = LLMClient(
         provider=provider,
         api_key=api_key,
@@ -471,7 +486,26 @@ def try_cloud_ai(
     system_prompt = MANGA_TRANSLATION_JSON_SYSTEM_PROMPT if response_schema else None
     messages = [{"role": "user", "content": prompt}]
     result = client.complete(messages, system_prompt=system_prompt, response_schema=response_schema)
-    return result.content if result else None
+    if not result:
+        # Transient: provider error, cooldown, malformed response. Retrying may well work.
+        return None
+    verdict = (
+        Verdict(REFUSED, result.refusal_reason or "provider", result.refusal_category)
+        if result.refused
+        else classify_structured({}, expected_json=bool(response_schema), content=result.content or "")
+    )
+    if verdict.usable:
+        return result.content
+    if outcome is not None:
+        outcome["verdict"] = verdict
+    record_refusal_outcome(provider, model, verdict, stage="try_cloud_ai")
+    logger.warning(
+        f"[{request_id}] Model '{model}' on '{provider}' returned {verdict.outcome} "
+        f"(reason={verdict.reason}); treating it as no answer so the ladder moves on."
+        if request_id
+        else f"Model '{model}' on '{provider}' returned {verdict.outcome} (reason={verdict.reason})."
+    )
+    return None
 
 
 def try_cloud_ai_vision(
@@ -843,16 +877,12 @@ def translate_text(
                 )
             else:
                 logger.info(f"{req_prefix}Trying provider '{provider}' with model '{user_model}'...")
+                # try_cloud_ai returns None for a refusal as well as a failure, having already
+                # logged and counted which it was, so this falls through to the next rung either
+                # way instead of re-asking the model that declined.
                 translated = try_cloud_ai(provider, api_key, user_model, prompt, request_id=request_id)
                 if translated:
                     cleaned = clean_translated_text(translated)
-                    verdict = classify_translation(cleaned)
-                    if not verdict.usable:
-                        logger.warning(
-                            f"{req_prefix}Model '{user_model}' returned {verdict.outcome} "
-                            f"(reason={verdict.reason}); routing to the next rung instead of re-asking it."
-                        )
-                        record_refusal_outcome(provider, user_model, verdict, stage="translate_text")
                     if is_valid_translation(text, cleaned, request_id=request_id):
                         return cleaned
 
@@ -875,6 +905,23 @@ def translate_text(
     return None
 
 
+def _batch_rungs(provider, user_model, use_fallback_models):
+    """Models between the pinned one and the configured fallback, all on the pinned provider."""
+    if not use_fallback_models:
+        return []
+    from worker.config import TL_CONFIG
+
+    if TL_CONFIG.provider != provider:
+        return []
+    seen = {user_model}
+    rungs = []
+    for model in getattr(TL_CONFIG, "llm_model_list", []) or []:
+        if model and model not in seen:
+            seen.add(model)
+            rungs.append(model)
+    return rungs
+
+
 def translate_batch_llm(
     regions,
     context_str="",
@@ -886,10 +933,20 @@ def translate_batch_llm(
     llm_model=None,
     routing_strategy=None,
     use_fallback_models=True,
+    last_outcome=None,
 ):
+    """Translate a chunk of regions in one call, walking the model rungs until one answers.
+
+    Pass a dict as ``last_outcome`` to learn *why* this returned None: it is set to
+    ``{"refused": True}`` when a model declined rather than failed. The caller needs that to
+    decide whether retrying is worth anything -- the retry pass re-asks the pinned model, which
+    is precisely the model that just refused.
+    """
     if not request_id:
         request_id = str(uuid.uuid4())[:8]
     req_prefix = f"[{request_id}] "
+    if last_outcome is None:
+        last_outcome = {}
 
     bubbles_input = []
     for r in regions:
@@ -990,6 +1047,7 @@ Input:
     else:
         if api_key:
             logger.info(f"{req_prefix}Batch: Trying provider '{provider}' with model '{user_model}'...")
+            pinned_outcome = {}
             res = try_cloud_ai(
                 provider,
                 api_key,
@@ -998,11 +1056,37 @@ Input:
                 response_schema,
                 request_id=request_id,
                 routing_strategy=routing_strategy,
+                outcome=pinned_outcome,
             )
             if res:
                 return res
+            if pinned_outcome.get("verdict", Verdict(OK)).refused:
+                # Remembered for this call so the caller can skip its retry pass, which re-asks
+                # this same model -- the one thing guaranteed not to help.
+                last_outcome["refused"] = True
+                logger.warning(
+                    f"{req_prefix}Batch: model '{user_model}' refused; going to the next rung rather than re-asking it."
+                )
 
-            # Fallback to the global default, crossing providers only if the pinned one is parked.
+            # Models to try next, all on the pinned provider. TL_LLM_MODEL_LIST was parsed into
+            # ModelConfig and only ever read by OCR, so a deployment that listed three
+            # translation models used one of them.
+            for rung in _batch_rungs(provider, user_model, use_fallback_models):
+                logger.info(f"{req_prefix}Batch: Trying rung '{rung}' on '{provider}'...")
+                res = try_cloud_ai(
+                    provider,
+                    api_key,
+                    rung,
+                    prompt,
+                    response_schema,
+                    request_id=request_id,
+                    routing_strategy=routing_strategy,
+                )
+                if res:
+                    return res
+
+            # Last, the configured fallback target. This is the only step allowed to change
+            # provider, and only when the pinned one is parked -- never because it refused.
             fallback = resolve_fallback_target(
                 provider, user_model, api_key, use_fallback_models, f"{req_prefix}Batch: "
             )
@@ -1021,8 +1105,7 @@ Input:
                 )
                 if res:
                     return res
-                else:
-                    logger.error(f"{req_prefix}Batch translation with fallback '{fb_provider}'/'{fb_model}' failed.")
+                logger.error(f"{req_prefix}Batch translation with fallback '{fb_provider}'/'{fb_model}' failed.")
             else:
                 logger.info(f"{req_prefix}Batch: No fallback applied (model identical or fallback disabled).")
     return None

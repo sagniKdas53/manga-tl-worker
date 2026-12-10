@@ -167,6 +167,11 @@ def process_translation(job_data):
         unmatched_chunks = chunk_regions_by_conversation(unmatched_regions, conversations, max_batch_size)
         translation_chunk_count = len(unmatched_chunks)
 
+        # Chunks whose every rung refused. The retry pass re-asks the pinned model, so for these
+        # it would be spending a call on the model that has already declined; they skip straight
+        # to the individual fallback. Written from the worker threads below, hence the set.
+        refused_chunk_ids = set()
+
         def process_chunk(idx, chunk):
             logger.info(
                 f"{req_prefix}Processing batch chunk {idx + 1}/{len(unmatched_chunks)} ({len(chunk)} regions)..."
@@ -176,6 +181,7 @@ def process_translation(job_data):
                     logger.debug(f"{req_prefix}translate_batch_llm input chunk: {chunk}")
                     logger.debug(f"{req_prefix}translate_batch_llm prompt context: {context_str}")
 
+                chunk_outcome = {}
                 batch_res = translate_batch_llm(
                     chunk,
                     context_str,
@@ -187,7 +193,10 @@ def process_translation(job_data):
                     llm_model=tl_model,
                     routing_strategy=routing_strategy,
                     use_fallback_models=use_fallback_models,
+                    last_outcome=chunk_outcome,
                 )
+                if chunk_outcome.get("refused"):
+                    refused_chunk_ids.update(r["id"] for r in chunk)
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(f"{req_prefix}translate_batch_llm output: {batch_res}")
 
@@ -227,16 +236,33 @@ def process_translation(job_data):
                 failed_batch_regions.append(r)
 
         # 3. Retry failed items
+        #
+        # Only the ones that *failed*. A region whose chunk was refused at every rung is left to
+        # the individual fallback below: this pass asks the pinned model again, which is the model
+        # that declined. Re-asking it was most of the cost of a refused page -- the same model was
+        # asked once for the batch, once here, and once more per region.
         LOCAL_AI_MAX_BATCH_RETRIES = 1
-        if failed_batch_regions:
+        retryable_regions = [r for r in failed_batch_regions if r["id"] not in refused_chunk_ids]
+        # Regions that skipped the retry pass are unresolved from the start, not resolved. Keeping
+        # this outside the retry block is what lets a page whose every chunk refused still reach
+        # the individual fallback below -- the rung most likely to answer, since it asks about one
+        # region at a time.
+        still_failed_regions = [r for r in failed_batch_regions if r["id"] in refused_chunk_ids]
+        if len(retryable_regions) < len(failed_batch_regions):
+            logger.info(
+                f"{req_prefix}Skipping the retry pass for "
+                f"{len(failed_batch_regions) - len(retryable_regions)} region(s) whose model refused: "
+                "going straight to the individual fallback."
+            )
+        if failed_batch_regions and retryable_regions:
             from worker.services.translation import wait_for_cooldown
 
             wait_for_cooldown(provider)
             logger.info(f"{req_prefix}Retry pass 1")
             logger.info(
-                f"{req_prefix}Retrying {len(failed_batch_regions)} failed items in batch (max {LOCAL_AI_MAX_BATCH_RETRIES} retry pass)..."
+                f"{req_prefix}Retrying {len(retryable_regions)} failed items in batch (max {LOCAL_AI_MAX_BATCH_RETRIES} retry pass)..."
             )
-            retry_chunks = chunk_regions_by_conversation(failed_batch_regions, conversations, max_batch_size)
+            retry_chunks = chunk_regions_by_conversation(retryable_regions, conversations, max_batch_size)
 
             def process_retry_chunk(idx, r_chunk):
                 logger.info(
@@ -278,8 +304,7 @@ def process_translation(job_data):
                         for rid, trans in r_chunk_mapping.items():
                             retry_mapping[rid] = trans
 
-            still_failed_regions = []
-            for r in failed_batch_regions:
+            for r in retryable_regions:
                 rid = r["id"]
                 translated = retry_mapping.get(rid)
 
@@ -295,41 +320,44 @@ def process_translation(job_data):
                     note_failure(rid, translated_text)
                     still_failed_regions.append(r)
 
-            # 4. Individual fallback for still-failed regions
-            if still_failed_regions and use_fallback_models:
-                from worker.services.translation import wait_for_cooldown
+        # 4. Individual fallback for still-failed regions
+        if still_failed_regions and use_fallback_models:
+            from worker.services.translation import wait_for_cooldown
 
-                wait_for_cooldown(provider)
-                logger.info(f"{req_prefix}Individual fallback")
-                logger.info(
-                    f"{req_prefix}Falling back to individual translation for {len(still_failed_regions)} regions (attempt 3/3)..."
+            wait_for_cooldown(provider)
+            logger.info(f"{req_prefix}Individual fallback")
+            logger.info(
+                f"{req_prefix}Falling back to individual translation for {len(still_failed_regions)} regions (attempt 3/3)..."
+            )
+            for r in still_failed_regions:
+                rid = r["id"]
+                text = r["text"]
+                lang = r["detectedLanguage"]
+
+                translated = translate_text(
+                    text,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    request_id=request_id,
+                    use_fallback_models=use_fallback_models,
+                    provider=job_data.get("tlProvider"),
+                    model=job_data.get("tlModel"),
+                    context_str=context_str,
+                    # If the pinned model refused this region's chunk, start a rung down.
+                    # Otherwise this pass asks it a third time about the same text.
+                    start_at_fallback=rid in refused_chunk_ids,
                 )
-                for r in still_failed_regions:
-                    rid = r["id"]
-                    text = r["text"]
-                    lang = r["detectedLanguage"]
-
-                    translated = translate_text(
-                        text,
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        request_id=request_id,
-                        use_fallback_models=use_fallback_models,
-                        provider=job_data.get("tlProvider"),
-                        model=job_data.get("tlModel"),
-                        context_str=context_str,
-                    )
-                    if translated and is_valid_translation(text, translated, request_id=request_id):
-                        resolved_translations[rid] = {
-                            "translatedText": translated,
-                            "translationNotes": "Individual translation fallback",
-                            "emotion": "",
-                            "tone": "",
-                        }
-                    else:
-                        logger.warning(f"{req_prefix}Giving up on '{text}' after 3 attempts.")
-                        note_failure(rid, translated)
-                        resolved_translations[rid] = None
+                if translated and is_valid_translation(text, translated, request_id=request_id):
+                    resolved_translations[rid] = {
+                        "translatedText": translated,
+                        "translationNotes": "Individual translation fallback",
+                        "emotion": "",
+                        "tone": "",
+                    }
+                else:
+                    logger.warning(f"{req_prefix}Giving up on '{text}' after 3 attempts.")
+                    note_failure(rid, translated)
+                    resolved_translations[rid] = None
 
     # Resolve which model actually served this job. TL_CONFIG is the process-wide default
     # frozen at import time, so reporting it here described the worker's configuration rather

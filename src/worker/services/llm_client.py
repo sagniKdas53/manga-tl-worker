@@ -20,9 +20,11 @@ from worker.config import (
     OPENROUTER_QUANTIZATIONS,
     OPENROUTER_REQUIRE_PARAMETERS,
     get_llm_session,
+    log_payload,
     logger,
 )
 from worker.provider_config import get_config_loader, get_provider_registry
+from worker.services.refusal import classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
 
 # Anthropic already sent max_tokens; everyone else was sending none at all, so the ceiling was
@@ -104,6 +106,14 @@ class LLMResponse:
     # object so json.loads() still succeeds, and the result looks valid while having silently lost
     # its trailing fields.
     finish_reason: str = ""
+    # The provider said outright that it refused. Every signal for this was being discarded:
+    # Anthropic's `stop_reason: "refusal"` was collapsed to "stop" along with everything that
+    # was not `max_tokens`, OpenAI's `finish_reason: "content_filter"` was read and never
+    # checked, and `message.refusal` was never read at all. A refusal then looked exactly like a
+    # clean completion, which is why it was retried on the model that gave it.
+    refused: bool = False
+    refusal_reason: str = ""
+    refusal_category: str = ""
 
     @property
     def truncated(self) -> bool:
@@ -570,8 +580,16 @@ class LLMClient:
             prompt_tokens = (usage.get("input_tokens", 0) or 0) + cached_tokens + cache_write_tokens
             completion_tokens = usage.get("output_tokens", 0) or 0
             total_tokens = prompt_tokens + completion_tokens
-            # Anthropic spells it "max_tokens"; normalize onto the OpenAI vocabulary.
-            finish_reason = "length" if data.get("stop_reason") == "max_tokens" else "stop"
+            # Anthropic spells it "max_tokens"; normalize onto the OpenAI vocabulary. Anything
+            # else is carried through rather than flattened to "stop" -- "refusal" and
+            # "model_context_window_exceeded" both used to read as a clean completion.
+            anthropic_stop = (data.get("stop_reason") or "").strip()
+            if anthropic_stop == "max_tokens":
+                finish_reason = "length"
+            elif anthropic_stop in ("refusal", "model_context_window_exceeded"):
+                finish_reason = anthropic_stop
+            else:
+                finish_reason = "stop"
             # Anthropic does not break reasoning out of output_tokens; only whether it happened.
             reasoning_tokens = None
             reasoning_present = any(b.get("type") == "thinking" for b in data.get("content", []))
@@ -650,6 +668,16 @@ class LLMClient:
         if generation_id:
             logger.info(f"{self.req_prefix}Generation {generation_id} via {upstream_provider or 'unknown'}")
 
+        verdict = classify_structured(data, finish_reason=finish_reason, content=content)
+        if verdict.refused:
+            logger.warning(
+                f"{self.req_prefix}Provider reported a refusal "
+                f"(reason={verdict.reason}{', category=' + verdict.category if verdict.category else ''}). "
+                f"Raw body logged at debug for comparison against collected samples."
+            )
+            logger.debug(f"{self.req_prefix}Refused response body: {log_payload(data)}")
+            record_refusal_outcome(self.provider, self.model, verdict, stage="llm_client")
+
         return LLMResponse(
             content=content,
             prompt_tokens=prompt_tokens,
@@ -666,4 +694,7 @@ class LLMClient:
             model_resolved=model_resolved or self.model,
             duration_ms=duration_ms,
             finish_reason=finish_reason,
+            refused=verdict.refused,
+            refusal_reason=verdict.reason if verdict.refused else "",
+            refusal_category=verdict.category,
         )
