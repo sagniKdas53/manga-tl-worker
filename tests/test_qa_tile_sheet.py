@@ -127,7 +127,7 @@ def test_rows_are_labelled_with_the_number_the_verdicts_come_back_under(monkeypa
         return sheet, labels
 
     monkeypatch.setattr(qa, "_tile_sheet", spy)
-    encoded, tiled = qa._maybe_tile(original, rendered, _regions(), _labels(), "page-bytes")
+    encoded, tiled = qa._maybe_tile(original, rendered, _regions(), [], _labels(), "page-bytes")
 
     assert tiled is True
     assert encoded != "page-bytes"
@@ -138,7 +138,7 @@ def test_the_flag_off_leaves_the_page_bytes_untouched():
     import worker.handlers.qa as qa
 
     original = Image.new("RGB", PAGE, (255, 255, 255))
-    encoded, tiled = qa._maybe_tile(original, original, _regions(), _labels(), "page-bytes")
+    encoded, tiled = qa._maybe_tile(original, original, _regions(), [], _labels(), "page-bytes")
     assert (encoded, tiled) == ("page-bytes", False)
 
 
@@ -147,7 +147,7 @@ def test_no_usable_box_falls_back_to_the_page_rather_than_sending_nothing(monkey
 
     monkeypatch.setattr(qa, "QA_VLM_TILED", True)
     original = Image.new("RGB", PAGE, (255, 255, 255))
-    encoded, tiled = qa._maybe_tile(original, original, [{"id": "r1"}], _labels(), "page-bytes")
+    encoded, tiled = qa._maybe_tile(original, original, [{"id": "r1"}], [], _labels(), "page-bytes")
     assert (encoded, tiled) == ("page-bytes", False)
 
 
@@ -164,7 +164,7 @@ def test_a_reversed_label_map_falls_back_to_the_page_instead_of_anonymous_crops(
     original = Image.new("RGB", PAGE, (255, 255, 255))
     reversed_map = {label: uuid for uuid, label in _labels().items()}
 
-    encoded, tiled = qa._maybe_tile(original, original, _regions(), reversed_map, "page-bytes")
+    encoded, tiled = qa._maybe_tile(original, original, _regions(), [], reversed_map, "page-bytes")
     assert (encoded, tiled) == ("page-bytes", False)
 
 
@@ -173,3 +173,95 @@ def test_one_labelled_region_among_unlabelled_ones_sends_only_that_row():
     sheet, labels = _tile_sheet(original, original, _regions(), {"r2": "2"}, 8)
     assert sheet is not None
     assert labels == ["2"]
+
+
+# The uncertain regions -- `cleanup_review`, where cleanup found no glyphs -- are the ones the
+# prompt asks the model to classify by looking at the artwork, and the verdict decides whether
+# that region's text stays hidden for good. `_translation_qa_regions` excludes them, so a sheet
+# built from the translation targets alone shows none of them.
+
+UNCERTAIN = {"id": "u1", "bboxX": 100, "bboxY": 400, "bboxW": 70, "bboxH": 30}
+
+
+def test_the_sheet_carries_the_uncertain_regions_too():
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    labels = {**_labels(), "u1": "3"}
+    sheet, tiled = _tile_sheet(original, original, [*_regions(), UNCERTAIN], labels, 8)
+    assert sheet is not None
+    assert tiled == ["1", "2", "3"], "an uncertain region the prompt asks about must be shown"
+
+
+def test_maybe_tile_merges_both_lists(monkeypatch):
+    import worker.handlers.qa as qa
+
+    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    labels = {**_labels(), "u1": "3"}
+
+    seen = {}
+    real = qa._tile_sheet
+
+    def spy(orig, rend, regions, label_map, margin):
+        seen["ids"] = [r.get("id") for r in regions]
+        return real(orig, rend, regions, label_map, margin)
+
+    monkeypatch.setattr(qa, "_tile_sheet", spy)
+    encoded, tiled = qa._maybe_tile(original, original, _regions(), [UNCERTAIN], labels, "page-bytes")
+
+    assert tiled is True
+    assert encoded != "page-bytes"
+    assert seen["ids"] == ["r1", "r2", "u1"]
+
+
+def test_a_region_in_both_lists_is_tiled_once(monkeypatch):
+    """They are disjoint by construction today; the merge must not rely on that staying true."""
+    import worker.handlers.qa as qa
+
+    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    regions = _regions()
+
+    seen = {}
+    real = qa._tile_sheet
+
+    def spy(orig, rend, rs, label_map, margin):
+        seen["ids"] = [r.get("id") for r in rs]
+        return real(orig, rend, rs, label_map, margin)
+
+    monkeypatch.setattr(qa, "_tile_sheet", spy)
+    qa._maybe_tile(original, original, regions, [regions[0]], _labels(), "page-bytes")
+    assert seen["ids"] == ["r1", "r2"]
+
+
+def test_one_region_it_cannot_show_sends_the_page_instead(monkeypatch):
+    """Asking about a region the sheet omits is asking the model to answer blind, and every
+    answer is a write. Dropping it from the prompt is no better: an uncertain region with no
+    verdict stays hidden anyway. So the sheet is not used at all."""
+    import worker.handlers.qa as qa
+
+    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    unusable = {"id": "u2", "bboxX": 0, "bboxY": 0, "bboxW": 0, "bboxH": 0}
+    labels = {**_labels(), "u2": "3"}
+
+    encoded, tiled = qa._maybe_tile(original, original, _regions(), [unusable], labels, "page-bytes")
+    assert (encoded, tiled) == ("page-bytes", False)
+
+
+def test_an_unlabelled_asked_about_region_also_sends_the_page(monkeypatch):
+    import worker.handlers.qa as qa
+
+    monkeypatch.setattr(qa, "QA_VLM_TILED", True)
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    encoded, tiled = qa._maybe_tile(original, original, _regions(), [UNCERTAIN], _labels(), "page-bytes")
+    assert (encoded, tiled) == ("page-bytes", False)
+
+
+def test_the_tiled_prompt_does_not_claim_the_sheet_shows_only_what_it_asks_about():
+    """A retry rung narrows its region list but reuses the sheet, so the sheet is a superset."""
+    targets = [
+        {"id": "r1", "text": "\u3042", "translatedText": "Ah", "bboxX": 10, "bboxY": 20, "bboxW": 80, "bboxH": 40}
+    ]
+    prompt = _vlm_qa_prompt(targets, [], {"r1": "1"}, tiled=True)
+    assert "may show rows you are not asked about" in prompt
+    assert "only the regions listed below, not the whole page" not in prompt

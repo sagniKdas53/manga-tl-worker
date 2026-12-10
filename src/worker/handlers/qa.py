@@ -1000,7 +1000,9 @@ You MUST return a JSON object containing a "results" key with an array of object
     label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
 
     # Optionally judge a sheet of per-region crop pairs rather than the two whole pages.
-    combined_base64, tiled_sheet_sent = _maybe_tile(img1, img2, qa_regions, label_by_uuid, combined_base64)
+    combined_base64, tiled_sheet_sent = _maybe_tile(
+        img1, img2, qa_regions, uncertain_regions, label_by_uuid, combined_base64
+    )
     prompt_vlm = _vlm_qa_prompt(qa_regions, uncertain_regions, label_by_uuid, tiled=tiled_sheet_sent)
 
     vlm_api_key = QA_CONFIG.resolve_key(provider)
@@ -1372,7 +1374,28 @@ You MUST return a JSON object containing a "results" key with an array of object
         raise
 
 
-def _maybe_tile(original, rendered, regions, label_by_uuid, page_base64):
+def _asked_about(qa_regions, uncertain_regions):
+    """Every region the vision prompt will ask about, in order, deduplicated by id.
+
+    The two lists are disjoint by construction -- ``_translation_qa_regions`` drops
+    ``cleanup_review`` and the uncertain list is exactly those -- so a sheet built from the
+    translation targets alone shows none of the uncertain boxes. The prompt would still ask the
+    model to classify each of them from artwork it was never sent, and an uncertain verdict
+    decides whether that region's text stays hidden for good. Deduplicated anyway, so this does
+    not depend on them staying disjoint.
+    """
+    seen = set()
+    merged = []
+    for region in list(qa_regions) + list(uncertain_regions):
+        key = str(region.get("id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(region)
+    return merged
+
+
+def _maybe_tile(original, rendered, qa_regions, uncertain_regions, label_by_uuid, page_base64):
     """Swap the page composite for a tile sheet when ``QA_VLM_TILED`` is on.
 
     Returns ``(base64, tiled)``. Both vision paths call this instead of building the sheet
@@ -1380,14 +1403,25 @@ def _maybe_tile(original, rendered, regions, label_by_uuid, page_base64):
     that a row's label is the number the verdicts will come back under -- is a map that reads
     the same in either direction and silently labels every row ``?`` when passed the wrong one.
 
-    Falls back to the page whenever no region has a usable box, so turning the flag on cannot
-    leave QA with nothing to look at.
+    The sheet must carry a row for *every* region the prompt asks about. A region the prompt
+    names but the sheet omits is one the model answers about blind, and both kinds of answer are
+    writes: a translation verdict rewrites or escalates the text, an uncertain verdict decides
+    whether it stays hidden. Dropping it from the prompt instead is no better -- an uncertain
+    region with no verdict stays hidden anyway. So a sheet that cannot show them all is not used,
+    and the page goes instead.
     """
     if not QA_VLM_TILED:
         return page_base64, False
+    regions = _asked_about(qa_regions, uncertain_regions)
     sheet, tiled_labels = _tile_sheet(original, rendered, regions, label_by_uuid, QA_VLM_TILE_MARGIN)
     if sheet is None:
-        logger.warning("[QA] QA_VLM_TILED is on but no region had a usable box; sending the page.")
+        logger.warning("[QA] QA_VLM_TILED is on but no region had a usable, labelled box; sending the page.")
+        return page_base64, False
+    if len(tiled_labels) != len(regions):
+        logger.warning(
+            f"[QA] QA_VLM_TILED is on but only {len(tiled_labels)} of {len(regions)} region(s) "
+            "could be tiled; sending the page rather than asking about a region it cannot show."
+        )
         return page_base64, False
     logger.info(
         f"[QA] Vision QA on a tile sheet: {len(tiled_labels)} region(s), "
@@ -1533,8 +1567,9 @@ Uncertain regions:
         "that region's artwork from the original Japanese page on the left and the same region "
         "from the English typeset page on the right, separated by a thin grey line. Each crop "
         "carries a margin of surrounding artwork so you can see collisions with nearby linework. "
-        "You are seeing only the regions listed below, not the whole page, so judge each region on "
-        "its own and do not comment on page-level composition or on anything outside these crops."
+        "You are seeing region crops, not the whole page, so judge each region on its own and do "
+        "not comment on page-level composition or on anything outside these crops. The sheet may "
+        "show rows you are not asked about; answer only for the regions listed below."
         if tiled
         else "Given the original Japanese manga page (left) and the English typeset page (right),"
     )
@@ -1667,7 +1702,9 @@ def _process_qa_vlm(job_data):
     label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
 
     # Optionally judge a sheet of per-region crop pairs rather than the two whole pages.
-    combined_base64, tiled_sheet_sent = _maybe_tile(img1, img2, qa_regions, label_by_uuid, combined_base64)
+    combined_base64, tiled_sheet_sent = _maybe_tile(
+        img1, img2, qa_regions, uncertain_regions, label_by_uuid, combined_base64
+    )
 
     provider = job_data.get("qaProvider") or QA_CONFIG.provider
     api_key = QA_CONFIG.resolve_key(provider)
