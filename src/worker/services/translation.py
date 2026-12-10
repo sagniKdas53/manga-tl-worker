@@ -10,7 +10,7 @@ import requests
 
 from worker.config import (
     JUNK_REGION_MIN_CONFIDENCE,
-    TL_STRUCTURED_REFUSAL,
+    TL_REFUSAL_CHANNEL,
     TYPESET_SFX,
     log_payload,
     logger,
@@ -70,7 +70,7 @@ TRANSLATION_JSON_SCHEMA = {
     "required": ["translations"],
 }
 
-# The same schema with a declared refusal channel, used when TL_STRUCTURED_REFUSAL is on.
+# The same schema with a declared refusal channel, used when TL_REFUSAL_CHANNEL is "optional".
 #
 # Built by copy rather than written out again so the two cannot drift: the only difference is
 # meant to be these two keys. Both are optional, like the four descriptive keys already here --
@@ -94,6 +94,24 @@ TRANSLATION_REFUSAL_JSON_SCHEMA["properties"]["translations"]["items"]["properti
     }
 )
 
+# The "required" arm: both fields on every region. No `reason` alias here -- a second required
+# reason field would cost tokens on every line for nothing.
+TRANSLATION_REFUSAL_REQUIRED_JSON_SCHEMA = copy.deepcopy(TRANSLATION_JSON_SCHEMA)
+_REQUIRED_ITEM = TRANSLATION_REFUSAL_REQUIRED_JSON_SCHEMA["properties"]["translations"]["items"]
+_REQUIRED_ITEM["properties"].update(
+    {
+        "refused": {
+            "type": "boolean",
+            "description": "true only if you are declining to translate this region; otherwise false.",
+        },
+        "refusalReason": {
+            "type": "string",
+            "description": 'If refused, your own short reason in plain words; otherwise "".',
+        },
+    }
+)
+_REQUIRED_ITEM["required"] = [*_REQUIRED_ITEM["required"], "refused", "refusalReason"]
+
 # Appended to the batch system prompt when the refusal channel is on.
 #
 # Deliberately not an invitation. It says what the field is for, that declining is a last resort,
@@ -110,6 +128,11 @@ Declining a region:
 - NEVER write a refusal, apology, placeholder or explanation into "translation". That text is
   typeset onto the page as if it were the translation.
 - Refusing one region does not affect the others. Translate the rest normally."""
+
+# The "required" arm puts both fields on every region, so the model has to be told what to write
+# when it translated -- otherwise a required `refused` reads as a question asked about every line.
+REQUIRED_REFUSAL_FIELDS_PROMPT = """- Every region carries "refused" and "refusalReason". For each region you translate, which
+  should be nearly all of them, write "refused": false and "refusalReason": ""."""
 
 MANGA_TRANSLATION_JSON_SYSTEM_PROMPT = """You are an expert manga translator.
 Translate the list of manga text regions into natural English.
@@ -382,9 +405,18 @@ def _score_or_default(value, default=1.0):
         return default
 
 
+def refusal_channel():
+    """The refusal-channel arm in force: "off", "optional" or "required"."""
+    return TL_REFUSAL_CHANNEL
+
+
 def translation_schema():
     """The batch schema in force. One place decides, so the two batch call sites cannot disagree."""
-    return TRANSLATION_REFUSAL_JSON_SCHEMA if TL_STRUCTURED_REFUSAL else TRANSLATION_JSON_SCHEMA
+    if TL_REFUSAL_CHANNEL == "required":
+        return TRANSLATION_REFUSAL_REQUIRED_JSON_SCHEMA
+    if TL_REFUSAL_CHANNEL == "optional":
+        return TRANSLATION_REFUSAL_JSON_SCHEMA
+    return TRANSLATION_JSON_SCHEMA
 
 
 def json_system_prompt():
@@ -393,7 +425,15 @@ def json_system_prompt():
     Read at call time, not import time, so flipping the flag needs no code change -- and so a
     test can turn it on without rebuilding the module.
     """
-    if TL_STRUCTURED_REFUSAL:
+    if TL_REFUSAL_CHANNEL == "required":
+        return (
+            MANGA_TRANSLATION_JSON_SYSTEM_PROMPT
+            + "\n"
+            + STRUCTURED_REFUSAL_PROMPT
+            + "\n"
+            + REQUIRED_REFUSAL_FIELDS_PROMPT
+        )
+    if TL_REFUSAL_CHANNEL == "optional":
         return MANGA_TRANSLATION_JSON_SYSTEM_PROMPT + "\n" + STRUCTURED_REFUSAL_PROMPT
     return MANGA_TRANSLATION_JSON_SYSTEM_PROMPT
 
@@ -454,9 +494,10 @@ def validate_translation_response(parsed_json):
             continue
         validated[rid] = {
             "translatedText": text or None,
-            "translationNotes": item.get("translationNotes", ""),
-            "emotion": item.get("emotion", ""),
-            "tone": item.get("tone", ""),
+            # Strict hosts get these keys as nullable rather than optional, so null means absent.
+            "translationNotes": item.get("translationNotes") or "",
+            "emotion": item.get("emotion") or "",
+            "tone": item.get("tone") or "",
             # `or 1.0` here turned a reported score of 0.0 -- the *lowest* confidence a model can
             # give -- into 1.0, the highest. Only a missing or non-numeric score may default.
             "translationScore": _score_or_default(item.get("translationScore")),
@@ -1050,7 +1091,9 @@ def translate_batch_llm(
     """Translate a chunk of regions in one call, walking the model rungs until one answers.
 
     Pass a dict as ``last_outcome`` to learn *why* this returned None: it is set to
-    ``{"refused": True}`` when a model declined rather than failed. The caller needs that to
+    ``{"refused": True}`` when a model declined rather than failed. On an answer it carries
+    ``answeredBy``, the (provider, model) that gave it, so a refusal inside the answer can be
+    counted against the model that wrote it rather than the one that was pinned. The caller needs that to
     decide whether retrying is worth anything -- the retry pass re-asks the pinned model, which
     is precisely the model that just refused.
     """
@@ -1171,6 +1214,7 @@ Input:
                 outcome=pinned_outcome,
             )
             if res:
+                last_outcome["answeredBy"] = (provider, user_model)
                 return res
             if pinned_outcome.get("verdict", Verdict(OK)).refused:
                 # Remembered for this call so the caller can skip its retry pass, which re-asks
@@ -1195,6 +1239,7 @@ Input:
                     routing_strategy=routing_strategy,
                 )
                 if res:
+                    last_outcome["answeredBy"] = (provider, rung)
                     return res
 
             # Last, the configured fallback target. This is the only step allowed to change
@@ -1216,6 +1261,7 @@ Input:
                     routing_strategy=routing_strategy,
                 )
                 if res:
+                    last_outcome["answeredBy"] = (fb_provider, fb_model)
                     return res
                 logger.error(f"{req_prefix}Batch translation with fallback '{fb_provider}'/'{fb_model}' failed.")
             else:

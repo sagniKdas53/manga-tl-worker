@@ -13,6 +13,7 @@ from worker.config import (
     redis_client,
 )
 from worker.services.layout import chunk_regions_by_conversation
+from worker.services.llm_client import response_format_for
 from worker.services.refusal import REFUSED, Verdict, record_refusal_outcome, refusal_counts
 from worker.services.region_policy import select_region_action
 from worker.services.translation import (
@@ -20,6 +21,7 @@ from worker.services.translation import (
     classify_translation,
     is_valid_translation,
     parse_and_validate_batch,
+    refusal_channel,
     should_translate_region,
     translate_batch_llm,
     translate_text,
@@ -106,6 +108,22 @@ def process_translation(job_data):
         `try_cloud_ai`, so the answer being empty no longer means the provider was silent.
         """
         failure_reasons[region_id] = reason or ("rejected" if answer else "unavailable")
+
+    def answered_by(entry) -> tuple[str, str]:
+        """The (provider, model) that wrote a batch entry, falling back to the pinned model."""
+        who = entry.get("_answeredBy") if isinstance(entry, dict) else None
+        if who:
+            return (str(who[0]), str(who[1]))
+        return (job_data.get("tlProvider") or TL_CONFIG.provider, job_data.get("tlModel") or "")
+
+    def tag_answers(mapping, outcome):
+        """Stamp each parsed entry with the model that answered, before the chunks are merged."""
+        who = outcome.get("answeredBy")
+        if mapping and who:
+            for entry in mapping.values():
+                if isinstance(entry, dict):
+                    entry["_answeredBy"] = who
+        return mapping
 
     for r in ocr_regions:
         if r.get("qaStatus") == "rejected":
@@ -214,7 +232,7 @@ def process_translation(job_data):
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(f"{req_prefix}translate_batch_llm output: {batch_res}")
 
-                return parse_and_validate_batch(batch_res, chunk)
+                return tag_answers(parse_and_validate_batch(batch_res, chunk), chunk_outcome)
             except Exception as e:
                 logger.error(f"{req_prefix}Standard batch translation failed for chunk {idx + 1}: {e}")
                 return None
@@ -271,8 +289,7 @@ def process_translation(job_data):
                 if declared_reason:
                     refusal_details[rid] = declared_reason
                 record_refusal_outcome(
-                    provider,
-                    job_data.get("tlModel") or "",
+                    *answered_by(translated),
                     Verdict(REFUSED, "declared_refusal", declared_reason[:200]),
                     stage="batch_item",
                 )
@@ -290,6 +307,9 @@ def process_translation(job_data):
 
             verdict = classify_translation(translated_text) if translated_text else None
             if verdict is not None and not verdict.usable:
+                # Counted like a declared refusal, or the arm without the refusal field -- where every
+                # refusal arrives as prose -- would look as if it refused nothing.
+                record_refusal_outcome(*answered_by(translated), verdict, stage="batch_item")
                 note_failure(rid, translated_text, reason=verdict.outcome)
                 failed_batch_regions.append(r)
                 if verdict.unreadable:
@@ -359,6 +379,7 @@ def process_translation(job_data):
                     if logger.isEnabledFor(logging.DEBUG):
                         logger.debug(f"{req_prefix}Retry translate_batch_llm input chunk: {r_chunk}")
 
+                    retry_outcome = {}
                     retry_res = translate_batch_llm(
                         r_chunk,
                         context_str,
@@ -370,11 +391,12 @@ def process_translation(job_data):
                         llm_model=tl_model,
                         routing_strategy=routing_strategy,
                         use_fallback_models=use_fallback_models,
+                        last_outcome=retry_outcome,
                     )
                     if logger.isEnabledFor(logging.DEBUG):
                         logger.debug(f"{req_prefix}Retry translate_batch_llm output: {retry_res}")
 
-                    return parse_and_validate_batch(retry_res, r_chunk)
+                    return tag_answers(parse_and_validate_batch(retry_res, r_chunk), retry_outcome)
                 except Exception as e:
                     logger.error(f"{req_prefix}Retry batch chunk {idx + 1} translation failed: {e}")
                     return None
@@ -411,6 +433,12 @@ def process_translation(job_data):
                     # still goes on to the individual fallback either way, which is a different
                     # model and so worth asking.
                     if isinstance(translated, dict) and translated.get("refused") is True:
+                        declared = (translated.get("refusalReason") or "").strip()
+                        record_refusal_outcome(
+                            *answered_by(translated),
+                            Verdict(REFUSED, "declared_refusal", declared[:200]),
+                            stage="batch_retry_item",
+                        )
                         note_failure(rid, None, reason="refused")
                         declared = (translated.get("refusalReason") or "").strip()
                         if declared:
@@ -420,6 +448,9 @@ def process_translation(job_data):
                             "refusal channel; leaving it to the individual fallback."
                         )
                     else:
+                        verdict = classify_translation(translated_text) if translated_text else None
+                        if verdict is not None and not verdict.usable:
+                            record_refusal_outcome(*answered_by(translated), verdict, stage="batch_retry_item")
                         note_failure(rid, translated_text)
                     still_failed_regions.append(r)
 
@@ -574,6 +605,30 @@ def process_translation(job_data):
             + cleanup_skipped,
             "translationChunkCount": translation_chunk_count,
         },
+    }
+
+    # One record per translation run for the refusal-channel A/B, sent on every run -- a run that
+    # refused nothing is the result that matters most, and it used to send nothing. Final outcomes
+    # are counted as well as refusals: an arm whose answers could not be read would otherwise look
+    # perfect, since nothing unreadable is ever counted as refused.
+    outcomes = dict.fromkeys(("translated", "refused", "unreadable", "unavailable", "rejected"), 0)
+    for entry in translations:
+        if not entry.get("translationFailed"):
+            outcomes["translated"] += 1
+        else:
+            reason = failure_reasons.get(entry["regionId"]) or "unavailable"
+            outcomes[reason if reason in outcomes else "rejected"] += 1
+    primary_provider = job_data.get("tlProvider") or TL_CONFIG.provider
+    primary_model = job_data.get("tlModel") or resolved_model
+    callback_payload["refusalAb"] = {
+        "channel": refusal_channel(),
+        "tlProvider": primary_provider,
+        "tlModel": primary_model,
+        "useFallbackModels": bool(job_data.get("useFallbackModels", True)),
+        "responseFormat": response_format_for(primary_provider, primary_model),
+        "regions": len(translations),
+        "outcomes": outcomes,
+        "refusals": refusal_counts(),
     }
 
     from worker.utils.rate_limit import build_cost_payload, format_cost

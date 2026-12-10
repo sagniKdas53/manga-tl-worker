@@ -36,5 +36,7 @@ def _forget_degraded_formats():
     from worker.services import llm_client
 
     llm_client.DEGRADED_FORMATS.clear()
+    llm_client.STRICT_FORMATS.clear()
     yield
     llm_client.DEGRADED_FORMATS.clear()
+    llm_client.STRICT_FORMATS.clear()

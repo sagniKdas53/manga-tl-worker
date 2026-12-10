@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from worker.handlers.translation import process_translation
+from worker.services.refusal import reset_refusal_counts
 
 REGION = {
     "id": "region-uuid-1",
@@ -51,6 +52,9 @@ def pipeline():
         post_res = MagicMock()
         post_res.status_code = 200
         post.return_value = post_res
+        # A real job starts with clean refusal counts (rq_tasks resets them); calling the handler
+        # directly does not, so one test's refusals would otherwise show up in the next.
+        reset_refusal_counts()
         yield cloud, post
 
 
@@ -113,3 +117,52 @@ def test_an_ordinary_translation_still_lands(pipeline):
     entry = post.call_args[1]["json"]["translations"][0]
     assert entry["translatedText"] == "Good morning!"
     assert entry["translationFailed"] is False
+
+
+JOB = {"imageId": "image-uuid-1", "jobId": "job-1", "tlProvider": "openrouter", "tlModel": "m1"}
+
+
+def test_every_run_reports_its_refusal_ab_record(pipeline):
+    """The A/B needs a row for each run, refusals or not. It used to ride on the cost block and
+    only when something was refused, so a clean run -- the result that matters -- left nothing."""
+    cloud, post = pipeline
+    cloud.return_value = _batch("Hello")
+    process_translation(dict(JOB))
+    record = post.call_args[1]["json"]["refusalAb"]
+    assert record["channel"] == "off"
+    assert (record["tlProvider"], record["tlModel"]) == ("openrouter", "m1")
+    assert record["responseFormat"] == "loose"
+    assert record["regions"] == 1
+    assert record["outcomes"] == {"translated": 1, "refused": 0, "unreadable": 0, "unavailable": 0, "rejected": 0}
+    assert record["refusals"] == []
+
+
+def test_a_refused_run_records_the_refusal_and_its_outcome(pipeline, monkeypatch):
+    import worker.services.translation as tl
+
+    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "required")
+    cloud, post = pipeline
+    cloud.return_value = _batch("[Translation omitted: explicit content.]")
+    process_translation(dict(JOB))
+    record = post.call_args[1]["json"]["refusalAb"]
+    assert record["channel"] == "required"
+    assert record["outcomes"]["refused"] == 1
+    assert record["outcomes"]["translated"] == 0
+    assert record["refusals"], "the refusal itself is counted, by model"
+    assert all(r["outcome"] == "refused" for r in record["refusals"])
+
+
+def test_a_declared_refusal_is_counted_apart_from_a_prose_one(pipeline, monkeypatch):
+    """The A/B question is whether the model uses the field or still writes prose."""
+    import worker.services.translation as tl
+
+    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "required")
+    cloud, post = pipeline
+    cloud.return_value = json.dumps(
+        {"translations": [{"id": "region-uuid-1", "translation": "", "refused": True, "refusalReason": "not this one"}]}
+    )
+    process_translation(dict(JOB))
+    payload = post.call_args[1]["json"]
+    reasons = {r["reason"] for r in payload["refusalAb"]["refusals"]}
+    assert "declared_refusal" in reasons
+    assert payload["refusalAb"]["outcomes"]["refused"] == 1

@@ -24,13 +24,13 @@ from worker.services.translation import (
 
 
 def test_the_channel_is_off_by_default():
-    assert tl.TL_STRUCTURED_REFUSAL is False
+    assert tl.TL_REFUSAL_CHANNEL == "off"
     assert translation_schema() is TRANSLATION_JSON_SCHEMA
     assert "refused" not in json_system_prompt()
 
 
 def test_on_it_swaps_the_schema_and_appends_the_instructions(monkeypatch):
-    monkeypatch.setattr(tl, "TL_STRUCTURED_REFUSAL", True)
+    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "optional")
     assert translation_schema() is TRANSLATION_REFUSAL_JSON_SCHEMA
     prompt = json_system_prompt()
     assert '"refused": true' in prompt
@@ -181,11 +181,11 @@ def test_the_handler_sends_the_schema_in_force_not_a_hardcoded_one(monkeypatch):
         "the handler must import the selector, not a fixed schema"
     )
 
-    monkeypatch.setattr(tl, "TL_STRUCTURED_REFUSAL", True)
+    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "optional")
     sent = tl.translation_schema()
     assert "refused" in sent["properties"]["translations"]["items"]["properties"]
 
-    monkeypatch.setattr(tl, "TL_STRUCTURED_REFUSAL", False)
+    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "off")
     sent = tl.translation_schema()
     assert "refused" not in sent["properties"]["translations"]["items"]["properties"]
 
@@ -229,3 +229,72 @@ def test_refusalReason_wins_when_both_are_present():
     )
     assert out is not None
     assert out["r1"]["refusalReason"] == "the explicit one"
+
+
+def test_the_flag_reads_three_settings_and_keeps_the_old_spelling():
+    from worker.config import _refusal_channel
+
+    assert _refusal_channel("required") == "required"
+    assert _refusal_channel(" Required ") == "required"
+    for optional in ("optional", "true", "1", "yes", "on"):
+        assert _refusal_channel(optional) == "optional", optional
+    for off in ("off", "false", "0", "", "nonsense"):
+        assert _refusal_channel(off) == "off", off
+
+
+def test_the_required_arm_asks_for_both_fields_on_every_region(monkeypatch):
+    monkeypatch.setattr(tl, "TL_REFUSAL_CHANNEL", "required")
+    item = translation_schema()["properties"]["translations"]["items"]
+    assert {"refused", "refusalReason"} <= set(item["required"])
+    assert "reason" not in item["properties"], "no second reason field to fill on every line"
+    plain = TRANSLATION_JSON_SCHEMA["properties"]["translations"]["items"]
+    assert "refused" not in plain["required"], "the shipping schema is untouched"
+    prompt = json_system_prompt()
+    assert '"refused": false and "refusalReason": ""' in prompt
+    assert "expected in this medium" in prompt, "the nudge against declining stays"
+    assert tl.refusal_channel() == "required"
+
+
+def test_the_required_arm_strict_form_keeps_the_refusal_fields_non_null():
+    """On a strict host the other optional keys become nullable; the two refusal fields must not,
+    or "required" would quietly allow the model to skip the question."""
+    from worker.services.llm_client import strict_json_schema
+
+    item = strict_json_schema(tl.TRANSLATION_REFUSAL_REQUIRED_JSON_SCHEMA)["properties"]["translations"]["items"]
+    assert item["properties"]["refused"]["type"] == "boolean"
+    assert item["properties"]["refusalReason"]["type"] == "string"
+    assert item["properties"]["emotion"]["type"] == ["string", "null"]
+    assert item["additionalProperties"] is False
+
+
+def test_nulls_from_a_strict_host_read_as_absent():
+    out = validate_translation_response(
+        {
+            "translations": [
+                {
+                    "id": "r1",
+                    "translation": "Hello",
+                    "translationNotes": None,
+                    "emotion": None,
+                    "tone": None,
+                    "translationScore": None,
+                    "refused": False,
+                    "refusalReason": "",
+                }
+            ]
+        }
+    )
+    assert out is not None
+    entry = out["r1"]
+    assert (entry["translationNotes"], entry["emotion"], entry["tone"]) == ("", "", "")
+    assert entry["translationScore"] == 1.0
+    assert entry["refused"] is False
+
+
+def test_a_null_refused_is_not_a_refusal():
+    out = validate_translation_response(
+        {"translations": [{"id": "r1", "translation": "Hi", "refused": None, "refusalReason": None}]}
+    )
+    assert out is not None
+    assert out["r1"]["refused"] is False
+    assert out["r1"]["refusalReason"] == ""

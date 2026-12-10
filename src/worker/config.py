@@ -275,6 +275,7 @@ ENABLE_QA_AUDIT_CACHE = os.environ.get("ENABLE_QA_AUDIT_CACHE", "false").lower()
 )
 QA_AUDIT_CACHE_DIR = os.environ.get("QA_AUDIT_CACHE_DIR", "/app/data/qa_audit")
 
+
 # Ask the model to declare a refusal in the response instead of writing one into the
 # translation.
 #
@@ -289,11 +290,23 @@ QA_AUDIT_CACHE_DIR = os.environ.get("QA_AUDIT_CACHE_DIR", "/app/data/qa_audit")
 # field away. Structured and prose refusals are counted under separate reasons so a measured
 # before/after answers that, rather than a guess. Shape-matching stays on either way: a model
 # that ignores the flag and writes prose is still caught.
-TL_STRUCTURED_REFUSAL = os.environ.get("TL_STRUCTURED_REFUSAL", "false").lower() in (
-    "true",
-    "1",
-    "yes",
-)
+#
+# Three settings, so the channel can be A/B tested on the hosts that refuse most:
+#   off       no refusal fields; refusals are found from the text alone
+#   optional  the fields may be sent ("true" means this, as it did when this was on/off)
+#   required  every region carries both fields, false and "" when it was translated
+# Strict hosts cannot express "optional": their format makes every key required, so there
+# `optional` behaves as `required`. Compare `off` with `required`.
+def _refusal_channel(raw: str) -> str:
+    value = raw.strip().lower()
+    if value == "required":
+        return "required"
+    if value in ("optional", "true", "1", "yes", "on"):
+        return "optional"
+    return "off"
+
+
+TL_REFUSAL_CHANNEL = _refusal_channel(os.environ.get("TL_STRUCTURED_REFUSAL", "off"))
 
 # Send vision QA a sheet of per-region crop pairs instead of the whole page beside the whole
 # render.

@@ -4,6 +4,7 @@ try_cloud_ai, try_cloud_ai_vision, and try_cloud_ai_vision_batch.
 Includes native prompt caching support for OpenRouter and Anthropic.
 """
 
+import copy
 import json
 import threading
 import time
@@ -143,6 +144,70 @@ PROVIDER_AUTH_FAILURES: dict[str, float] = {}
 # the worker's lifetime: a model's support for json_schema doesn't change between calls.
 DEGRADED_FORMATS: set[tuple[str, str]] = set()
 
+# (provider, model) pairs that rejected a schema as sent but accepted its strict form (see
+# strict_json_schema), so later calls send the strict form straight away. Added only once a strict
+# request succeeds, for the same reason as DEGRADED_FORMATS.
+STRICT_FORMATS: set[tuple[str, str]] = set()
+
+
+def strict_json_schema(schema: dict) -> dict:
+    """The same schema in the form strict structured-output hosts insist on.
+
+    Some hosts (Meta's and Google's among those behind OpenRouter, 2026-12) reject any schema in
+    which an object allows unlisted keys, or in which a property is not listed as required. Both
+    are legal JSON Schema, and our schemas used both, so those hosts answered 400 and we fell back
+    to plain JSON mode, where the model chose its own key names and nothing could be read.
+
+    The strict form closes every object and lists every property as required. A property that was
+    optional becomes nullable instead, so the model can still say "nothing here" -- readers must
+    accept null wherever a key used to be optional. Returns a copy; a schema already in this form
+    comes back equal.
+    """
+
+    def nullable(prop: dict) -> dict:
+        kind = prop.get("type")
+        if isinstance(kind, str):
+            prop = {**prop, "type": [kind, "null"]}
+        elif isinstance(kind, list):
+            if "null" not in kind:
+                prop = {**prop, "type": [*kind, "null"]}
+        else:
+            return {"anyOf": [prop, {"type": "null"}]}
+        if isinstance(prop.get("enum"), list) and None not in prop["enum"]:
+            prop["enum"] = [*prop["enum"], None]
+        return prop
+
+    def walk(node):
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        node = {key: walk(value) for key, value in node.items()}
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            required = set(node.get("required") or [])
+            node["properties"] = {
+                name: (prop if name in required else nullable(prop)) for name, prop in properties.items()
+            }
+            node["required"] = list(properties)
+            node["additionalProperties"] = False
+        return node
+
+    strict = walk(copy.deepcopy(schema))
+    assert isinstance(strict, dict)
+    return strict
+
+
+def response_format_for(provider: str, model: str) -> str:
+    """Which form of structured output this worker now sends the model: "loose", "strict" or
+    "json_object". Recorded with each translation run so an A/B compares like with like."""
+    if (provider, model) in DEGRADED_FORMATS:
+        return "json_object"
+    if (provider, model) in STRICT_FORMATS:
+        return "strict"
+    return "loose"
+
+
 COOLDOWN_BASE_SECONDS = 10.0
 COOLDOWN_MAX_SECONDS = 120.0
 # Long enough to cover the whole retry ladder above a single job, short enough that fixing the key
@@ -243,6 +308,7 @@ class LLMClient:
             self.headers.update(extra)
 
         self._degraded_format = (self.provider, self.model) in DEGRADED_FORMATS
+        self._strict_format = (self.provider, self.model) in STRICT_FORMATS
         # What a 404 from OpenRouter's routing has turned off for this client's calls: "hosts" (the
         # quantization and ignore filters), "reasoning", "require_parameters". See _relax_routing.
         self._relaxed_routing: set[str] = set()
@@ -343,7 +409,7 @@ class LLMClient:
                         "type": "json_schema",
                         "json_schema": {
                             "name": "structured_output",
-                            "schema": response_schema,
+                            "schema": strict_json_schema(response_schema) if self._strict_format else response_schema,
                             "strict": True,
                         },
                     }
@@ -413,6 +479,31 @@ class LLMClient:
         if session_id:
             payload["session_id"] = session_id
 
+    def _step_down_format(self, payload: dict, detail: str) -> bool:
+        """Answer a 400 to a json_schema request with the next form to try. False when none is left.
+
+        First the strict form of the same schema, which strict hosts accept; only then plain JSON
+        mode, which keeps the call alive but lets the model choose its own key names. A schema
+        already in strict form goes straight to plain JSON.
+        """
+        response_format = payload.get("response_format")
+        if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
+            return False
+        if not self._strict_format:
+            self._strict_format = True
+            sent = response_format["json_schema"]["schema"]
+            strict = strict_json_schema(sent)
+            if strict != sent:
+                logger.warning(f"{self.req_prefix}400 with json_schema — retrying with its strict form: {detail[:300]}")
+                response_format["json_schema"]["schema"] = strict
+                return True
+        if self._degraded_format:
+            return False
+        logger.warning(f"{self.req_prefix}400 with json_schema — degrading to json_object: {detail[:300]}")
+        payload["response_format"] = {"type": "json_object"}
+        self._remember_degraded_format()
+        return True
+
     def _remember_degraded_format(self) -> None:
         # Only this client steps down for now. The pair joins DEGRADED_FORMATS once a degraded
         # request actually succeeds, so a 400 that had another cause does not pin the model to
@@ -428,36 +519,36 @@ class LLMClient:
     def _execute_with_retry(self, payload: dict) -> LLMResponse:
         """Execute HTTP request with Tenacity backoff."""
         start = time.perf_counter()
-        try:
-            response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
-        except requests.exceptions.Timeout as e:
-            raise TransientAPIError(f"Timeout: {e}") from e
-        except requests.exceptions.ConnectionError as e:
-            raise TransientAPIError(f"Connection error: {e}") from e
+        while True:
+            try:
+                response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
+            except requests.exceptions.Timeout as e:
+                raise TransientAPIError(f"Timeout: {e}") from e
+            except requests.exceptions.ConnectionError as e:
+                raise TransientAPIError(f"Connection error: {e}") from e
 
-        if response.status_code == 429:
-            cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
-            raise TransientAPIError(f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429)
+            if response.status_code == 429:
+                cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
+                raise TransientAPIError(f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429)
 
-        if response.status_code == 400 and is_content_refusal(response.text):
-            raise ContentRefusedError(f"Content refused by upstream filter (400) — {response.text[:300]}")
+            if response.status_code == 400 and is_content_refusal(response.text):
+                raise ContentRefusedError(f"Content refused by upstream filter (400) — {response.text[:300]}")
 
-        if response.status_code == 400 and not self._degraded_format:
-            if payload.get("response_format", {}).get("type") == "json_schema":
-                logger.warning(
-                    f"{self.req_prefix}400 with json_schema — degrading to json_object: {response.text[:300]}"
-                )
-                payload["response_format"] = {"type": "json_object"}
-                self._remember_degraded_format()
-                raise TransientAPIError("Degrading json_schema to json_object", status_code=400)
-            if "output_config" in payload:
-                # Structured outputs are not available on every Anthropic model, and there is no
-                # json_object tier to step down to. Drop the constraint and let the caller's JSON
-                # system prompt carry it — which is exactly the behaviour before it was added.
-                logger.warning(f"{self.req_prefix}400 with output_config — dropping structured output")
-                payload.pop("output_config")
-                self._remember_degraded_format()
-                raise TransientAPIError("Dropping unsupported output_config", status_code=400)
+            # Settling the output format is not a transient failure, so it does not spend one of the
+            # three attempts or wait out a backoff: the next form is sent at once. Each step can
+            # happen once per client, so this loop ends.
+            if response.status_code == 400 and self._step_down_format(payload, response.text):
+                continue
+            break
+
+        if response.status_code == 400 and not self._degraded_format and "output_config" in payload:
+            # Structured outputs are not available on every Anthropic model, and there is no
+            # json_object tier to step down to. Drop the constraint and let the caller's JSON
+            # system prompt carry it — which is exactly the behaviour before it was added.
+            logger.warning(f"{self.req_prefix}400 with output_config — dropping structured output")
+            payload.pop("output_config")
+            self._remember_degraded_format()
+            raise TransientAPIError("Dropping unsupported output_config", status_code=400)
 
         if response.status_code >= 500:
             raise TransientAPIError(f"Server error: {response.status_code}", status_code=response.status_code)
@@ -483,6 +574,8 @@ class LLMClient:
 
         if self._degraded_format:
             DEGRADED_FORMATS.add((self.provider, self.model))
+        elif self._strict_format and isinstance(payload.get("response_format"), dict):
+            STRICT_FORMATS.add((self.provider, self.model))
         return self._parse_response(response.json(), time.perf_counter() - start)
 
     def _relax_routing(self, payload: dict, detail: str) -> None:
