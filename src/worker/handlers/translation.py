@@ -265,7 +265,11 @@ def process_translation(job_data):
                 note_failure(rid, None, reason="refused")
                 failed_batch_regions.append(r)
                 refused_chunk_ids.add(rid)
-                refusal_details[rid] = declared_reason or "the model declared a refusal and gave no reason"
+                # Only the model's own words go here: the Reader quotes this as "the model's
+                # stated reason". A sentence of ours in that position would be put in the model's
+                # mouth, and the UI already reads correctly when there is no reason at all.
+                if declared_reason:
+                    refusal_details[rid] = declared_reason
                 record_refusal_outcome(
                     provider,
                     job_data.get("tlModel") or "",
@@ -301,7 +305,6 @@ def process_translation(job_data):
                     )
                 else:
                     refused_chunk_ids.add(rid)
-                    refusal_details.setdefault(rid, "the model answered with a refusal instead of a translation")
                     logger.warning(
                         f"{req_prefix}Region {rid} was refused inside the batch response "
                         f"(reason={verdict.reason}); skipping the retry pass on the same model."
@@ -401,7 +404,23 @@ def process_translation(job_data):
                 if translated_text and is_valid_translation(r["text"], translated_text, request_id=request_id):
                     resolved_translations[rid] = translated
                 else:
-                    note_failure(rid, translated_text)
+                    # The retry pass sends the schema in force too, so this model can declare a
+                    # refusal of its own. Say so: filed as "unavailable" instead -- which is what
+                    # an empty answer defaults to -- a page whose every region was declined here
+                    # would be re-queued through RQ and walk the whole ladder again. The region
+                    # still goes on to the individual fallback either way, which is a different
+                    # model and so worth asking.
+                    if isinstance(translated, dict) and translated.get("refused") is True:
+                        note_failure(rid, None, reason="refused")
+                        declared = (translated.get("refusalReason") or "").strip()
+                        if declared:
+                            refusal_details[rid] = declared
+                        logger.warning(
+                            f"{req_prefix}Region {rid} was declined by the retry model through the "
+                            "refusal channel; leaving it to the individual fallback."
+                        )
+                    else:
+                        note_failure(rid, translated_text)
                     still_failed_regions.append(r)
 
         # 4. Individual fallback for still-failed regions

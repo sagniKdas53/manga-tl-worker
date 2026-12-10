@@ -364,6 +364,20 @@ def should_translate_region(region):
     return True
 
 
+def _score_or_default(value, default=1.0):
+    """A reported translation score, or the default when none was reported.
+
+    0.0 is a real score and must survive: a falsy-check here read it as "absent" and replaced the
+    model's lowest confidence with the highest.
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def translation_schema():
     """The batch schema in force. One place decides, so the two batch call sites cannot disagree."""
     return TRANSLATION_REFUSAL_JSON_SCHEMA if TL_STRUCTURED_REFUSAL else TRANSLATION_JSON_SCHEMA
@@ -435,7 +449,9 @@ def validate_translation_response(parsed_json):
             "translationNotes": item.get("translationNotes", ""),
             "emotion": item.get("emotion", ""),
             "tone": item.get("tone", ""),
-            "translationScore": float(item.get("translationScore", 1.0) or 1.0),
+            # `or 1.0` here turned a reported score of 0.0 -- the *lowest* confidence a model can
+            # give -- into 1.0, the highest. Only a missing or non-numeric score may default.
+            "translationScore": _score_or_default(item.get("translationScore")),
             "refused": refused,
             "refusalReason": reason,
         }

@@ -222,12 +222,13 @@ def process_region_redo(job_data):
                 verdict = tl_outcome.get("verdict")
                 if verdict is not None and verdict.refused:
                     callback_payload["failureReason"] = "refused"
-                    callback_payload["refusalDetail"] = (
-                        "the model declined this region" if not verdict.category else verdict.category
-                    )
+                    # Only when the model actually said something. `category` is the provider's
+                    # own refusal category where one came back; our own wording must not be
+                    # quoted to the user as the model's stated reason.
+                    if verdict.category:
+                        callback_payload["refusalDetail"] = verdict.category
                 elif verdict is not None and verdict.unreadable:
                     callback_payload["failureReason"] = "unreadable"
-                    callback_payload["refusalDetail"] = "the model could not make out the source text"
                 else:
                     callback_payload["failureReason"] = "unavailable"
             logger.info(f"{req_prefix}Redo Translation result: '{translated}' (failed={translated is None})")
