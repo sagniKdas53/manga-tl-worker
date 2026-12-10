@@ -458,6 +458,10 @@ def _verdict_refusal(result):
     Checks every field the backend would act on, not just the corrected text: a refusal in
     `qaFeedback` alone still routes a re-translation, and `correctedSourceText` is written
     straight over the region's source text.
+
+    An unreadable note (``[Illegible]``) is screened out of the *replacement* fields only, where it
+    would be written over the page. In `qaFeedback` it is the model reporting on the source --
+    exactly what a re-OCR escalation says -- and dropping it lost the escalation it came with.
     """
     for field, value in (
         ("directFix.correctedText", (result.get("directFix") or {}).get("correctedText")),
@@ -467,7 +471,7 @@ def _verdict_refusal(result):
         if not isinstance(value, str) or not value.strip():
             continue
         verdict = classify_text(value)
-        if not verdict.usable:
+        if verdict.refused or (verdict.unreadable and field != "qaFeedback"):
             return f"{field}:{verdict.outcome}/{verdict.reason}"
     return ""
 

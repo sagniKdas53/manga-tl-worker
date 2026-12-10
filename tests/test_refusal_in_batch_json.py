@@ -117,6 +117,25 @@ def test_a_page_refused_whole_is_reported_not_re_queued(pipeline, use_fallback):
     assert entry["failureReason"] == "refused"
 
 
+def test_a_page_refused_then_timed_out_is_still_re_queued(pipeline):
+    """The pinned model refused, but the model after it only failed to answer -- a timeout, a 429.
+    That page is not refused: another attempt could reach the second model, so it re-queues."""
+    from worker import config
+
+    cloud, post = pipeline
+    config.TL_CONFIG.llm_model_list = ["m2"]
+
+    def call(_provider, _key, model, *_args, outcome=None, **_kwargs):
+        if model == "m1" and outcome is not None:
+            outcome["verdict"] = Verdict(REFUSED, "provider_stop_reason")
+        return None
+
+    cloud.side_effect = call
+    with pytest.raises(RuntimeError, match="retrying"):
+        process_translation({"imageId": "image-uuid-1", "jobId": "job-1", "useFallbackModels": True})
+    assert not post.called
+
+
 def test_an_unreadable_item_is_not_re_queued_either(pipeline):
     """The model read the source and could not decipher it; another attempt reads the same noise."""
     cloud, post = pipeline

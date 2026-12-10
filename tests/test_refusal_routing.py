@@ -76,6 +76,48 @@ def test_a_refused_batch_reports_it_so_the_retry_pass_can_be_skipped(mock_cloud)
         assert outcome.get("refused") is True
 
 
+def _refuse_only(*models):
+    """Models in `models` decline; any other gives no answer at all, as a timeout would."""
+
+    def call(_provider, _key, model, *_args, **kwargs):
+        if model in models and kwargs.get("outcome") is not None:
+            kwargs["outcome"]["verdict"] = Verdict(REFUSED, "provider_stop_reason")
+        return None
+
+    return call
+
+
+@patch("worker.services.translation.try_cloud_ai")
+def test_a_batch_every_model_refused_is_declined(mock_cloud):
+    """Only then may the caller file the chunk as refused and skip re-queueing it."""
+    mock_cloud.side_effect = _refuse_only("m1", "m2")
+    with patch("worker.config.TL_CONFIG") as tl:
+        tl.provider = "openai"
+        tl.resolve_key.return_value = "key"
+        tl.llm_model = "m1"
+        tl.llm_model_list = ["m2"]
+        outcome = {}
+        assert translate_batch_llm([{"id": "1", "text": "こんにちは"}], llm_model="m1", last_outcome=outcome) is None
+    assert outcome.get("refused") is True
+    assert outcome.get("declined") is True
+
+
+@patch("worker.services.translation.try_cloud_ai")
+def test_a_refusal_then_a_timeout_is_not_declined(mock_cloud):
+    """The pinned model refused, but the next one only failed to answer. A later attempt could
+    reach it, so the job must stay re-queueable: refused (skip the retry pass), not declined."""
+    mock_cloud.side_effect = _refuse_only("m1")
+    with patch("worker.config.TL_CONFIG") as tl:
+        tl.provider = "openai"
+        tl.resolve_key.return_value = "key"
+        tl.llm_model = "m1"
+        tl.llm_model_list = ["m2"]
+        outcome = {}
+        assert translate_batch_llm([{"id": "1", "text": "こんにちは"}], llm_model="m1", last_outcome=outcome) is None
+    assert outcome.get("refused") is True
+    assert outcome.get("declined") is not True
+
+
 @patch("worker.services.translation.try_cloud_ai")
 def test_a_transient_batch_failure_is_not_reported_as_refused(mock_cloud):
     """Otherwise an ordinary provider blip would skip the retry pass that would have fixed it."""

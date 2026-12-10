@@ -74,6 +74,34 @@ def test_a_refusal_in_the_feedback_alone_is_dropped():
     assert _sanitize_qa_results([poisoned], REGIONS) == []
 
 
+def test_an_unreadable_note_on_a_re_ocr_escalation_is_kept():
+    """`[Illegible]` in the feedback is the model reporting on the source -- which is what a re-OCR
+    escalation is for. Dropping it as a refusal lost the escalation along with it."""
+    escalation = _result(
+        "r1",
+        "failed",
+        qaFeedback="[Illegible]",
+        escalation={"ocrBad": False, "needsReOcr": True, "needsManualIntervention": False},
+    )
+    assert _sanitize_qa_results([escalation], REGIONS) == [escalation]
+
+
+def test_an_unreadable_note_as_replacement_text_is_still_dropped():
+    """Written over the page, the same note would replace a translation with a placeholder."""
+    as_fix = _result(
+        "r1",
+        "direct_fix",
+        qaFeedback="See below.",
+        directFix={"correctedText": "[Illegible]", "suggestedFontSize": 12},
+    )
+    as_source = _result(
+        "r2",
+        "failed",
+        escalation={"ocrBad": True, "correctedSourceText": "[Unclear text]", "needsReOcr": False},
+    )
+    assert _sanitize_qa_results([as_fix, as_source], REGIONS) == []
+
+
 def test_one_refused_region_does_not_discard_the_others():
     """A refusal is per-region. The rest of the page's verdicts are still verdicts."""
     good = _result("r2", "passed")

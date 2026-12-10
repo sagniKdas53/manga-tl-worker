@@ -205,11 +205,12 @@ def process_translation(job_data):
         # it would be spending a call on the model that has already declined; they skip straight
         # to the individual fallback. Written from the worker threads below, hence the set.
         refused_chunk_ids = set()
-        # Regions whose chunk came back with no answer *because* it was refused: the pinned model
-        # declined and no rung after it answered. They have no item to read a refusal from, so
+        # Regions whose chunk came back with no answer *because* it was refused: every model the
+        # batch asked declined. They have no item to read a refusal from, so
         # without this they would reach `note_failure` empty-handed and be filed "unavailable" --
-        # which re-queues the job, to be refused again. A chunk a later rung did answer is not
-        # in here: an item missing from a real answer is a different failure.
+        # which re-queues the job, to be refused again. Not in here: a chunk a later rung did
+        # answer (an item missing from a real answer is a different failure), and a chunk where a
+        # later rung only timed out or was rate-limited -- that one is worth re-queueing.
         declined_region_ids = set()
 
         def process_chunk(idx, chunk):
@@ -237,8 +238,8 @@ def process_translation(job_data):
                 )
                 if chunk_outcome.get("refused"):
                     refused_chunk_ids.update(r["id"] for r in chunk)
-                    if not batch_res:
-                        declined_region_ids.update(r["id"] for r in chunk)
+                if chunk_outcome.get("declined") and not batch_res:
+                    declined_region_ids.update(r["id"] for r in chunk)
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(f"{req_prefix}translate_batch_llm output: {batch_res}")
 
@@ -408,8 +409,8 @@ def process_translation(job_data):
                         # The individual fallback below then starts a rung down rather than asking
                         # the model that has now declined this text twice.
                         refused_chunk_ids.update(r["id"] for r in r_chunk)
-                        if not retry_res:
-                            declined_region_ids.update(r["id"] for r in r_chunk)
+                    if retry_outcome.get("declined") and not retry_res:
+                        declined_region_ids.update(r["id"] for r in r_chunk)
                     if logger.isEnabledFor(logging.DEBUG):
                         logger.debug(f"{req_prefix}Retry translate_batch_llm output: {retry_res}")
 

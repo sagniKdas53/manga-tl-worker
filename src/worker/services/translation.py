@@ -1192,7 +1192,11 @@ Input:
             if res:
                 last_outcome["answeredBy"] = (provider, user_model)
                 return res
-            if pinned_outcome.get("verdict", Verdict(OK)).refused:
+            # Whether every model asked so far declined. Only then is the batch's "no answer" a
+            # refusal; a rung that timed out or was rate-limited could answer on a later attempt,
+            # so the caller must still be free to re-queue the job for it.
+            every_model_refused = pinned_outcome.get("verdict", Verdict(OK)).refused
+            if every_model_refused:
                 # Remembered for this call so the caller can skip its retry pass, which re-asks
                 # this same model -- the one thing guaranteed not to help.
                 last_outcome["refused"] = True
@@ -1210,6 +1214,7 @@ Input:
             for rung in _batch_rungs(provider, user_model, use_fallback_models):
                 attempted.add((provider, rung))
                 logger.info(f"{req_prefix}Batch: Trying rung '{rung}' on '{provider}'...")
+                rung_outcome = {}
                 res = try_cloud_ai(
                     provider,
                     api_key,
@@ -1218,10 +1223,12 @@ Input:
                     response_schema,
                     request_id=request_id,
                     routing_strategy=routing_strategy,
+                    outcome=rung_outcome,
                 )
                 if res:
                     last_outcome["answeredBy"] = (provider, rung)
                     return res
+                every_model_refused = every_model_refused and rung_outcome.get("verdict", Verdict(OK)).refused
 
             # Last, the configured fallback target. This is the only step allowed to change
             # provider, and only when the pinned one is parked -- never because it refused.
@@ -1237,6 +1244,7 @@ Input:
                 fb_provider, fb_key, fb_model = fallback
                 logger.info(f"{req_prefix}Batch: Falling back to '{fb_provider}' with model '{fb_model}'...")
 
+                fb_outcome = {}
                 res = try_cloud_ai(
                     fb_provider,
                     fb_key,
@@ -1245,13 +1253,19 @@ Input:
                     response_schema,
                     request_id=request_id,
                     routing_strategy=routing_strategy,
+                    outcome=fb_outcome,
                 )
                 if res:
                     last_outcome["answeredBy"] = (fb_provider, fb_model)
                     return res
+                every_model_refused = every_model_refused and fb_outcome.get("verdict", Verdict(OK)).refused
                 logger.error(f"{req_prefix}Batch translation with fallback '{fb_provider}'/'{fb_model}' failed.")
             else:
                 logger.info(f"{req_prefix}Batch: No fallback applied (model identical or fallback disabled).")
+            if every_model_refused:
+                # Every model asked declined: the caller files the chunk as refused, not as a
+                # provider failure worth re-queueing the whole job for.
+                last_outcome["declined"] = True
     return None
 
 
