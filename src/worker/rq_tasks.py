@@ -32,6 +32,7 @@ from worker.handlers import (
     process_translation,
 )
 from worker.job_attempt import AttemptExpired, bind_attempt, current_attempt
+from worker.services.refusal import reset_refusal_counts
 from worker.utils.rate_limit import reset_job_costs
 
 logger = logging.getLogger(__name__)
@@ -219,6 +220,8 @@ def process_job_rq(queue_name, job_data):
     # job, so the list is bound here rather than reset inside each handler. Handler-level resets
     # against a shared global meant a job starting mid-flight discarded another job's costs.
     reset_job_costs()
+    # Refusal tallies are per job for the same reason, and bound in the same place.
+    reset_refusal_counts()
     stage = queue_name.removeprefix("queue:")
     attempt = int(job_data.get("attempt", 1))
     max_attempts = int(job_data.get("maxAttempts", 3))

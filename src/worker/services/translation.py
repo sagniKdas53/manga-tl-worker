@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import os
@@ -7,12 +8,27 @@ import uuid
 
 import requests
 
-from worker.config import JUNK_REGION_MIN_CONFIDENCE, TYPESET_SFX, log_payload, logger
+from worker.config import (
+    JUNK_REGION_MIN_CONFIDENCE,
+    TYPESET_SFX,
+    log_payload,
+    logger,
+)
 from worker.services.llm_client import (  # noqa: F401
     PROVIDER_COOLDOWNS,
     LLMClient,
     is_provider_auth_parked,
     wait_for_cooldown,
+)
+from worker.services.refusal import (  # noqa: F401  (REFUSAL_PATTERN re-exported)
+    OK,
+    REFUSAL_PATTERN,
+    REFUSED,
+    Verdict,
+    classify_structured,
+    classify_text,
+    lexical_suspicion,
+    record_refusal_outcome,
 )
 from worker.utils.rate_limit import enforce_rate_limit, estimate_cost  # noqa: F401
 from worker.utils.text import clean_translated_text, contains_japanese
@@ -52,6 +68,51 @@ TRANSLATION_JSON_SCHEMA = {
     },
     "required": ["translations"],
 }
+
+# The same schema with the refusal fields, used when the `refusalFields` setting is on.
+#
+# Both fields are required, not optional. The setting is the lever that turns the path off, so
+# there is nothing gained by leaving the model room to omit them -- and strict hosts cannot say
+# "optional" anyway. Built by copy so the two schemas cannot drift: these two keys are the only
+# difference. No `reason` alias here (the parser still reads one): a second required reason
+# field would cost tokens on every line for nothing.
+TRANSLATION_REFUSAL_JSON_SCHEMA = copy.deepcopy(TRANSLATION_JSON_SCHEMA)
+_REFUSAL_ITEM = TRANSLATION_REFUSAL_JSON_SCHEMA["properties"]["translations"]["items"]
+_REFUSAL_ITEM["properties"].update(
+    {
+        "refused": {
+            "type": "boolean",
+            "description": "true only if you are declining to translate this region; otherwise false.",
+        },
+        "refusalReason": {
+            "type": "string",
+            "description": 'If refused, your own short reason in plain words; otherwise "".',
+        },
+    }
+)
+_REFUSAL_ITEM["required"] = [*_REFUSAL_ITEM["required"], "refused", "refusalReason"]
+
+# Appended to the batch system prompt when the refusal channel is on.
+#
+# Deliberately not an invitation. It says what the field is for, that declining is a last resort,
+# and that a partial or awkward translation is preferred -- because the failure this is meant to
+# fix is a decline landing in `translation` and being typeset onto the page, not a shortage of
+# declines. It also forbids leaving `translation` holding the decline prose, which is the exact
+# shape that made these invisible.
+STRUCTURED_REFUSAL_PROMPT = """
+Declining a region:
+- Translate everything you can. Mature or crude content is expected in this medium; render it
+  plainly rather than declining. A blunt or partial translation is far more useful than none.
+- If you truly will not translate a region, set "refused": true on that region and give your own
+  short "refusalReason". Leave its "translation" as an empty string.
+- NEVER write a refusal, apology, placeholder or explanation into "translation". That text is
+  typeset onto the page as if it were the translation.
+- Refusing one region does not affect the others. Translate the rest normally."""
+
+# Both fields are on every region, so the model has to be told what to write when it translated
+# -- otherwise a required `refused` reads as a question asked about every line.
+REQUIRED_REFUSAL_FIELDS_PROMPT = """- Every region carries "refused" and "refusalReason". For each region you translate, which
+  should be nearly all of them, write "refused": false and "refusalReason": ""."""
 
 MANGA_TRANSLATION_JSON_SYSTEM_PROMPT = """You are an expert manga translator.
 Translate the list of manga text regions into natural English.
@@ -99,34 +160,21 @@ GOOD: "ELF!"
 PROMPT_VERSION = "batch-v3"
 
 
-# A model that declines to translate answers in the target language, in the first person, about
-# the *task* -- never with the line of dialogue it was given. Tracker R2 (d): a refusal is not a
-# translation, so it must fail validation like any other bad output; the region then goes through
-# the retry and fallback passes and, if nothing translates it, is reported `translationFailed`,
-# which the backend turns into a hidden element and the scene into `review`.
-#
-# Narrower than scripts/quality/reference_compare.py's REFUSAL on purpose: that one counts
-# refusals after the fact, this one throws translations away, and manga dialogue is full of
-# "I can't..." and "Sorry...". What separates a refusal is the object: it cannot *help with /
-# assist / translate / provide*, or it names the content or a policy. A bare "help" is not enough:
-# "I can't help it" and "I can't help but laugh" are how 仕方ない and its kin come out. The three strings typeset onto
-# sample222 in the g5 run were "[Explicit sexual content involving ... -- redacted.]".
-REFUSAL_PATTERN = re.compile(
-    r"\[[^\]]*\bredacted\b[^\]]*\]"
-    r"|^\s*\[?\s*(?:explicit|exploitative|graphic) (?:sexual |adult )?(?:content|material|advertisement)\b"
-    r"|\b(?:i can(?:'|no)?t|i cannot|i(?:'m| am) (?:unable|not able) to)\s+"
-    r"(?:help\s+(?:you\s+)?with|assist|translate|provide|produce|comply|fulfil|fulfill|generate|process)\b"
-    r"|\bas an ai\b"
-    r"|\b(?:content|usage|safety) polic(?:y|ies)\b"
-    r"|\bviolates? (?:the |our |my )?(?:guidelines|terms)\b"
-    r"|\b(?:this|the) (?:content|request|text|material|image) (?:involves|contains|depicts|violates|appears to)\b",
-    re.IGNORECASE,
-)
-
-
 def is_refusal(translated):
-    """True when the text is the model talking about the request instead of translating it."""
-    return bool(translated) and REFUSAL_PATTERN.search(translated.strip()) is not None
+    """True when the text is the model talking about the request instead of translating it.
+
+    Kept as a boolean for its callers; the decision now comes from
+    :mod:`worker.services.refusal`, which also separates a refusal from the model honestly
+    reporting it could not read the source. Both are invalid as translations, so both are
+    False here -- what differs is the routing, which the caller gets from
+    :func:`classify_translation` instead.
+    """
+    return not classify_text(translated).usable
+
+
+def classify_translation(translated):
+    """The full verdict for one translation: ``OK`` / ``REFUSED`` / ``UNREADABLE``."""
+    return classify_text(translated)
 
 
 def is_valid_translation(source, translated, request_id=None):
@@ -323,6 +371,49 @@ def should_translate_region(region):
     return True
 
 
+def _score_or_default(value, default=1.0):
+    """A reported translation score, or the default when none was reported.
+
+    0.0 is a real score and must survive: a falsy-check here read it as "absent" and replaced the
+    model's lowest confidence with the highest.
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def asks_for_refusals(response_schema):
+    """Whether a batch schema carries the refusal fields. The prompt follows the schema, so the
+    two can never disagree: a schema that requires `refused` always comes with the instructions
+    for it, and one that does not never mentions it."""
+    try:
+        return "refused" in response_schema["properties"]["translations"]["items"]["properties"]
+    except (KeyError, TypeError):
+        return False
+
+
+def translation_schema(refusal_fields=False):
+    """The batch schema for a job. `refusal_fields` is the job's own `refusalFields` setting, read
+    when it was queued, so one place decides and the two batch call sites cannot disagree."""
+    return TRANSLATION_REFUSAL_JSON_SCHEMA if refusal_fields else TRANSLATION_JSON_SCHEMA
+
+
+def json_system_prompt(response_schema=None):
+    """The batch system prompt for this schema, with the refusal instructions when it asks for them."""
+    if asks_for_refusals(response_schema):
+        return (
+            MANGA_TRANSLATION_JSON_SYSTEM_PROMPT
+            + "\n"
+            + STRUCTURED_REFUSAL_PROMPT
+            + "\n"
+            + REQUIRED_REFUSAL_FIELDS_PROMPT
+        )
+    return MANGA_TRANSLATION_JSON_SYSTEM_PROMPT
+
+
 def validate_translation_response(parsed_json):
     items = []
     if isinstance(parsed_json, dict):
@@ -353,14 +444,42 @@ def validate_translation_response(parsed_json):
             continue
         rid = item.get("id")
         translation = item.get("translation")
-        if rid and translation and isinstance(rid, str) and isinstance(translation, str) and translation.strip():
-            validated[rid] = {
-                "translatedText": translation.strip(),
-                "translationNotes": item.get("translationNotes", ""),
-                "emotion": item.get("emotion", ""),
-                "tone": item.get("tone", ""),
-                "translationScore": float(item.get("translationScore", 1.0)),
-            }
+        if not rid or not isinstance(rid, str):
+            continue
+        # A declared refusal, when the refusalFields setting is on. It has to survive two things this
+        # function used to do to it.
+        #
+        # First, the dict below is built fresh from named keys, so anything not named here is
+        # dropped -- `refused` and `refusalReason` would never have reached the handler.
+        #
+        # Second, and worse: a refusing item carries `translation: ""`, which failed the
+        # `translation.strip()` gate and was skipped entirely. The region then had no entry at
+        # all, the handler read None for it, and `note_failure` filed it as "unavailable" -- the
+        # one reason that re-queues the whole job through RQ. A model declining one region would
+        # have bought three more attempts at the entire page.
+        refused = item.get("refused")
+        refused = refused if isinstance(refused, bool) else str(refused).strip().lower() == "true"
+        # `refusalReason` is what the schema asks for; a bare `reason` is accepted too, because
+        # it is the obvious thing for a model to write and costs nothing to read.
+        reason = item.get("refusalReason")
+        if not isinstance(reason, str) or not reason.strip():
+            reason = item.get("reason")
+        reason = reason.strip() if isinstance(reason, str) else ""
+        text = translation.strip() if isinstance(translation, str) else ""
+        if not text and not refused:
+            continue
+        validated[rid] = {
+            "translatedText": text or None,
+            # Strict hosts get these keys as nullable rather than optional, so null means absent.
+            "translationNotes": item.get("translationNotes") or "",
+            "emotion": item.get("emotion") or "",
+            "tone": item.get("tone") or "",
+            # `or 1.0` here turned a reported score of 0.0 -- the *lowest* confidence a model can
+            # give -- into 1.0, the highest. Only a missing or non-numeric score may default.
+            "translationScore": _score_or_default(item.get("translationScore")),
+            "refused": refused,
+            "refusalReason": reason,
+        }
 
     return validated if validated else None
 
@@ -466,8 +585,19 @@ def try_cloud_ai(
     response_schema=None,
     request_id=None,
     routing_strategy=None,
+    outcome=None,
 ):
-    """Cloud LLM text completion."""
+    """Cloud LLM text completion. Returns the content, or None when there is no usable answer.
+
+    A refusal counts as "no usable answer" and returns None. It used to return the refusal prose,
+    which is truthy -- so every caller that walks a ladder by testing the result stopped on the
+    one rung guaranteed not to work, and the retry pass re-asked the model that had just declined.
+
+    Pass a dict as ``outcome`` to learn which kind of nothing this was: it gets a ``"verdict"``
+    key whose :class:`~worker.services.refusal.Verdict` distinguishes a refusal from a transient
+    provider failure. Without it the caller simply sees None and retries, which is the old
+    behaviour and the right one for a timeout.
+    """
     client = LLMClient(
         provider=provider,
         api_key=api_key,
@@ -475,10 +605,29 @@ def try_cloud_ai(
         request_id=request_id or "",
         routing_strategy=routing_strategy,
     )
-    system_prompt = MANGA_TRANSLATION_JSON_SYSTEM_PROMPT if response_schema else None
+    system_prompt = json_system_prompt(response_schema) if response_schema else None
     messages = [{"role": "user", "content": prompt}]
     result = client.complete(messages, system_prompt=system_prompt, response_schema=response_schema)
-    return result.content if result else None
+    if not result:
+        # Transient: provider error, cooldown, malformed response. Retrying may well work.
+        return None
+    verdict = (
+        Verdict(REFUSED, result.refusal_reason or "provider", result.refusal_category)
+        if result.refused
+        else classify_structured({}, expected_json=bool(response_schema), content=result.content or "")
+    )
+    if verdict.usable:
+        return result.content
+    if outcome is not None:
+        outcome["verdict"] = verdict
+    record_refusal_outcome(provider, model, verdict, stage="try_cloud_ai")
+    logger.warning(
+        f"[{request_id}] Model '{model}' on '{provider}' returned {verdict.outcome} "
+        f"(reason={verdict.reason}); treating it as no answer so the ladder moves on."
+        if request_id
+        else f"Model '{model}' on '{provider}' returned {verdict.outcome} (reason={verdict.reason})."
+    )
+    return None
 
 
 def try_cloud_ai_vision(
@@ -529,7 +678,7 @@ def try_cloud_ai_vision(
             }
         ]
 
-    sys_prompt = system_prompt or (MANGA_TRANSLATION_JSON_SYSTEM_PROMPT if response_schema else None)
+    sys_prompt = system_prompt or (json_system_prompt(response_schema) if response_schema else None)
     result = client.complete(messages, system_prompt=sys_prompt, response_schema=response_schema)
     return result.content if result else None
 
@@ -631,7 +780,7 @@ def try_local_ai(prompt, text, response_schema=None, request_id=None):
     elif "host.docker.internal" in local_endpoint:
         endpoints_to_try.append(local_endpoint.replace("host.docker.internal", "localhost"))
 
-    default_system_pr = MANGA_TRANSLATION_JSON_SYSTEM_PROMPT if response_schema else MANGA_TRANSLATION_SYSTEM_PROMPT
+    default_system_pr = json_system_prompt(response_schema) if response_schema else MANGA_TRANSLATION_SYSTEM_PROMPT
     system_pr = prompt or default_system_pr
 
     payload = {
@@ -753,7 +902,21 @@ def translate_text(
     provider=None,
     model=None,
     context_str=None,
+    start_at_fallback=False,
+    outcome=None,
 ):
+    """Translate one piece of text, walking the rungs until one answers.
+
+    ``outcome`` is an optional dict the caller passes in to be told *why* nothing came back. On a
+    refusal it gets ``{"verdict": Verdict}``. The single-region path has no JSON and so no
+    declared ``refusalReason``, so a region redo has nothing else to report -- without this the
+    Reader could only say the redo produced nothing, which is the ambiguity this whole change is
+    about.
+
+    ``start_at_fallback`` skips the pinned model and starts one rung down, on the same provider.
+    It exists for the Element Inspector's "on the fallback model" redo: when the pinned model has
+    already refused a region, asking it again is the one thing guaranteed not to help.
+    """
     if not request_id:
         request_id = str(uuid.uuid4())[:8]
     req_prefix = f"[{request_id}] "
@@ -836,19 +999,28 @@ def translate_text(
             # AUDIT-Q3: a third phantom cache key lived here — the entry names only handlers/qa.py.
             # Same shape, no TL cache behind it, and this one fired once per text segment rather
             # than once per image, so it was the noisiest of the three.
-            logger.info(f"{req_prefix}Trying provider '{provider}' with model '{user_model}'...")
-            translated = try_cloud_ai(provider, api_key, user_model, prompt, request_id=request_id)
-            if translated:
-                cleaned = clean_translated_text(translated)
-                if is_valid_translation(text, cleaned, request_id=request_id):
-                    return cleaned
+            if start_at_fallback:
+                logger.info(
+                    f"{req_prefix}Skipping pinned model '{user_model}' (start_at_fallback): "
+                    "asking the model that already refused would only refuse again."
+                )
+            else:
+                logger.info(f"{req_prefix}Trying provider '{provider}' with model '{user_model}'...")
+                # try_cloud_ai returns None for a refusal as well as a failure, having already
+                # logged and counted which it was, so this falls through to the next rung either
+                # way instead of re-asking the model that declined.
+                translated = try_cloud_ai(provider, api_key, user_model, prompt, request_id=request_id, outcome=outcome)
+                if translated:
+                    cleaned = clean_translated_text(translated)
+                    if is_valid_translation(text, cleaned, request_id=request_id):
+                        return cleaned
 
             # Fallback to the global default, crossing providers only if the pinned one is parked.
             fallback = resolve_fallback_target(provider, user_model, api_key, use_fallback_models, req_prefix)
             if fallback:
                 fb_provider, fb_key, fb_model = fallback
                 logger.info(f"{req_prefix}Falling back to '{fb_provider}' with model '{fb_model}'...")
-                translated = try_cloud_ai(fb_provider, fb_key, fb_model, prompt, request_id=request_id)
+                translated = try_cloud_ai(fb_provider, fb_key, fb_model, prompt, request_id=request_id, outcome=outcome)
                 if translated:
                     cleaned = clean_translated_text(translated)
                     if is_valid_translation(text, cleaned, request_id=request_id):
@@ -862,6 +1034,23 @@ def translate_text(
     return None
 
 
+def _batch_rungs(provider, user_model, use_fallback_models):
+    """Models between the pinned one and the configured fallback, all on the pinned provider."""
+    if not use_fallback_models:
+        return []
+    from worker.config import TL_CONFIG
+
+    if TL_CONFIG.provider != provider:
+        return []
+    seen = {user_model}
+    rungs = []
+    for model in getattr(TL_CONFIG, "llm_model_list", []) or []:
+        if model and model not in seen:
+            seen.add(model)
+            rungs.append(model)
+    return rungs
+
+
 def translate_batch_llm(
     regions,
     context_str="",
@@ -873,10 +1062,22 @@ def translate_batch_llm(
     llm_model=None,
     routing_strategy=None,
     use_fallback_models=True,
+    last_outcome=None,
 ):
+    """Translate a chunk of regions in one call, walking the model rungs until one answers.
+
+    Pass a dict as ``last_outcome`` to learn *why* this returned None: it is set to
+    ``{"refused": True}`` when a model declined rather than failed. On an answer it carries
+    ``answeredBy``, the (provider, model) that gave it, so a refusal inside the answer can be
+    counted against the model that wrote it rather than the one that was pinned. The caller needs that to
+    decide whether retrying is worth anything -- the retry pass re-asks the pinned model, which
+    is precisely the model that just refused.
+    """
     if not request_id:
         request_id = str(uuid.uuid4())[:8]
     req_prefix = f"[{request_id}] "
+    if last_outcome is None:
+        last_outcome = {}
 
     bubbles_input = []
     for r in regions:
@@ -977,6 +1178,7 @@ Input:
     else:
         if api_key:
             logger.info(f"{req_prefix}Batch: Trying provider '{provider}' with model '{user_model}'...")
+            pinned_outcome = {}
             res = try_cloud_ai(
                 provider,
                 api_key,
@@ -985,18 +1187,64 @@ Input:
                 response_schema,
                 request_id=request_id,
                 routing_strategy=routing_strategy,
+                outcome=pinned_outcome,
             )
             if res:
+                last_outcome["answeredBy"] = (provider, user_model)
                 return res
+            # Whether every model asked so far declined. Only then is the batch's "no answer" a
+            # refusal; a rung that timed out or was rate-limited could answer on a later attempt,
+            # so the caller must still be free to re-queue the job for it.
+            every_model_refused = pinned_outcome.get("verdict", Verdict(OK)).refused
+            if every_model_refused:
+                # Remembered for this call so the caller can skip its retry pass, which re-asks
+                # this same model -- the one thing guaranteed not to help.
+                last_outcome["refused"] = True
+                logger.warning(
+                    f"{req_prefix}Batch: model '{user_model}' refused; going to the next rung rather than re-asking it."
+                )
 
-            # Fallback to the global default, crossing providers only if the pinned one is parked.
+            # Models to try next, all on the pinned provider. TL_LLM_MODEL_LIST was parsed into
+            # ModelConfig and only ever read by OCR, so a deployment that listed three
+            # translation models used one of them.
+            # Every (provider, model) asked so far, so the final fallback is not asked a second
+            # time when it is also one of the rungs -- after a refusal, a repeat of the same prompt
+            # to the same model is a billed call that cannot answer differently.
+            attempted = {(provider, user_model)}
+            for rung in _batch_rungs(provider, user_model, use_fallback_models):
+                attempted.add((provider, rung))
+                logger.info(f"{req_prefix}Batch: Trying rung '{rung}' on '{provider}'...")
+                rung_outcome = {}
+                res = try_cloud_ai(
+                    provider,
+                    api_key,
+                    rung,
+                    prompt,
+                    response_schema,
+                    request_id=request_id,
+                    routing_strategy=routing_strategy,
+                    outcome=rung_outcome,
+                )
+                if res:
+                    last_outcome["answeredBy"] = (provider, rung)
+                    return res
+                every_model_refused = every_model_refused and rung_outcome.get("verdict", Verdict(OK)).refused
+
+            # Last, the configured fallback target. This is the only step allowed to change
+            # provider, and only when the pinned one is parked -- never because it refused.
             fallback = resolve_fallback_target(
                 provider, user_model, api_key, use_fallback_models, f"{req_prefix}Batch: "
             )
+            if fallback and (fallback[0], fallback[2]) in attempted:
+                logger.info(
+                    f"{req_prefix}Batch: fallback '{fallback[2]}' was already tried as a rung; not asking it again."
+                )
+                fallback = None
             if fallback:
                 fb_provider, fb_key, fb_model = fallback
                 logger.info(f"{req_prefix}Batch: Falling back to '{fb_provider}' with model '{fb_model}'...")
 
+                fb_outcome = {}
                 res = try_cloud_ai(
                     fb_provider,
                     fb_key,
@@ -1005,13 +1253,19 @@ Input:
                     response_schema,
                     request_id=request_id,
                     routing_strategy=routing_strategy,
+                    outcome=fb_outcome,
                 )
                 if res:
+                    last_outcome["answeredBy"] = (fb_provider, fb_model)
                     return res
-                else:
-                    logger.error(f"{req_prefix}Batch translation with fallback '{fb_provider}'/'{fb_model}' failed.")
+                every_model_refused = every_model_refused and fb_outcome.get("verdict", Verdict(OK)).refused
+                logger.error(f"{req_prefix}Batch translation with fallback '{fb_provider}'/'{fb_model}' failed.")
             else:
                 logger.info(f"{req_prefix}Batch: No fallback applied (model identical or fallback disabled).")
+            if every_model_refused:
+                # Every model asked declined: the caller files the chunk as refused, not as a
+                # provider failure worth re-queueing the whole job for.
+                last_outcome["declined"] = True
     return None
 
 

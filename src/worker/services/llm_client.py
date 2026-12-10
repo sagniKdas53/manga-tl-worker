@@ -4,6 +4,7 @@ try_cloud_ai, try_cloud_ai_vision, and try_cloud_ai_vision_batch.
 Includes native prompt caching support for OpenRouter and Anthropic.
 """
 
+import copy
 import json
 import threading
 import time
@@ -20,9 +21,11 @@ from worker.config import (
     OPENROUTER_QUANTIZATIONS,
     OPENROUTER_REQUIRE_PARAMETERS,
     get_llm_session,
+    log_payload,
     logger,
 )
 from worker.provider_config import get_config_loader, get_provider_registry
+from worker.services.refusal import classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
 
 # Anthropic already sent max_tokens; everyone else was sending none at all, so the ceiling was
@@ -104,6 +107,14 @@ class LLMResponse:
     # object so json.loads() still succeeds, and the result looks valid while having silently lost
     # its trailing fields.
     finish_reason: str = ""
+    # The provider said outright that it refused. Every signal for this was being discarded:
+    # Anthropic's `stop_reason: "refusal"` was collapsed to "stop" along with everything that
+    # was not `max_tokens`, OpenAI's `finish_reason: "content_filter"` was read and never
+    # checked, and `message.refusal` was never read at all. A refusal then looked exactly like a
+    # clean completion, which is why it was retried on the model that gave it.
+    refused: bool = False
+    refusal_reason: str = ""
+    refusal_category: str = ""
 
     @property
     def truncated(self) -> bool:
@@ -132,6 +143,70 @@ PROVIDER_AUTH_FAILURES: dict[str, float] = {}
 # a flag on the client alone was forgotten and each request paid one failed call first. Kept for
 # the worker's lifetime: a model's support for json_schema doesn't change between calls.
 DEGRADED_FORMATS: set[tuple[str, str]] = set()
+
+# (provider, model) pairs that rejected a schema as sent but accepted its strict form (see
+# strict_json_schema), so later calls send the strict form straight away. Added only once a strict
+# request succeeds, for the same reason as DEGRADED_FORMATS.
+STRICT_FORMATS: set[tuple[str, str]] = set()
+
+
+def strict_json_schema(schema: dict) -> dict:
+    """The same schema in the form strict structured-output hosts insist on.
+
+    Some hosts (Meta's and Google's among those behind OpenRouter, 2026-12) reject any schema in
+    which an object allows unlisted keys, or in which a property is not listed as required. Both
+    are legal JSON Schema, and our schemas used both, so those hosts answered 400 and we fell back
+    to plain JSON mode, where the model chose its own key names and nothing could be read.
+
+    The strict form closes every object and lists every property as required. A property that was
+    optional becomes nullable instead, so the model can still say "nothing here" -- readers must
+    accept null wherever a key used to be optional. Returns a copy; a schema already in this form
+    comes back equal.
+    """
+
+    def nullable(prop: dict) -> dict:
+        kind = prop.get("type")
+        if isinstance(kind, str):
+            prop = {**prop, "type": [kind, "null"]}
+        elif isinstance(kind, list):
+            if "null" not in kind:
+                prop = {**prop, "type": [*kind, "null"]}
+        else:
+            return {"anyOf": [prop, {"type": "null"}]}
+        if isinstance(prop.get("enum"), list) and None not in prop["enum"]:
+            prop["enum"] = [*prop["enum"], None]
+        return prop
+
+    def walk(node):
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        node = {key: walk(value) for key, value in node.items()}
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            required = set(node.get("required") or [])
+            node["properties"] = {
+                name: (prop if name in required else nullable(prop)) for name, prop in properties.items()
+            }
+            node["required"] = list(properties)
+            node["additionalProperties"] = False
+        return node
+
+    strict = walk(copy.deepcopy(schema))
+    assert isinstance(strict, dict)
+    return strict
+
+
+def response_format_for(provider: str, model: str) -> str:
+    """Which form of structured output this worker now sends the model: "loose", "strict" or
+    "json_object". Recorded with each translation run so an A/B compares like with like."""
+    if (provider, model) in DEGRADED_FORMATS:
+        return "json_object"
+    if (provider, model) in STRICT_FORMATS:
+        return "strict"
+    return "loose"
+
 
 COOLDOWN_BASE_SECONDS = 10.0
 COOLDOWN_MAX_SECONDS = 120.0
@@ -233,6 +308,7 @@ class LLMClient:
             self.headers.update(extra)
 
         self._degraded_format = (self.provider, self.model) in DEGRADED_FORMATS
+        self._strict_format = (self.provider, self.model) in STRICT_FORMATS
         # What a 404 from OpenRouter's routing has turned off for this client's calls: "hosts" (the
         # quantization and ignore filters), "reasoning", "require_parameters". See _relax_routing.
         self._relaxed_routing: set[str] = set()
@@ -333,7 +409,7 @@ class LLMClient:
                         "type": "json_schema",
                         "json_schema": {
                             "name": "structured_output",
-                            "schema": response_schema,
+                            "schema": strict_json_schema(response_schema) if self._strict_format else response_schema,
                             "strict": True,
                         },
                     }
@@ -403,6 +479,31 @@ class LLMClient:
         if session_id:
             payload["session_id"] = session_id
 
+    def _step_down_format(self, payload: dict, detail: str) -> bool:
+        """Answer a 400 to a json_schema request with the next form to try. False when none is left.
+
+        First the strict form of the same schema, which strict hosts accept; only then plain JSON
+        mode, which keeps the call alive but lets the model choose its own key names. A schema
+        already in strict form goes straight to plain JSON.
+        """
+        response_format = payload.get("response_format")
+        if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
+            return False
+        if not self._strict_format:
+            self._strict_format = True
+            sent = response_format["json_schema"]["schema"]
+            strict = strict_json_schema(sent)
+            if strict != sent:
+                logger.warning(f"{self.req_prefix}400 with json_schema — retrying with its strict form: {detail[:300]}")
+                response_format["json_schema"]["schema"] = strict
+                return True
+        if self._degraded_format:
+            return False
+        logger.warning(f"{self.req_prefix}400 with json_schema — degrading to json_object: {detail[:300]}")
+        payload["response_format"] = {"type": "json_object"}
+        self._remember_degraded_format()
+        return True
+
     def _remember_degraded_format(self) -> None:
         # Only this client steps down for now. The pair joins DEGRADED_FORMATS once a degraded
         # request actually succeeds, so a 400 that had another cause does not pin the model to
@@ -418,36 +519,36 @@ class LLMClient:
     def _execute_with_retry(self, payload: dict) -> LLMResponse:
         """Execute HTTP request with Tenacity backoff."""
         start = time.perf_counter()
-        try:
-            response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
-        except requests.exceptions.Timeout as e:
-            raise TransientAPIError(f"Timeout: {e}") from e
-        except requests.exceptions.ConnectionError as e:
-            raise TransientAPIError(f"Connection error: {e}") from e
+        while True:
+            try:
+                response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
+            except requests.exceptions.Timeout as e:
+                raise TransientAPIError(f"Timeout: {e}") from e
+            except requests.exceptions.ConnectionError as e:
+                raise TransientAPIError(f"Connection error: {e}") from e
 
-        if response.status_code == 429:
-            cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
-            raise TransientAPIError(f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429)
+            if response.status_code == 429:
+                cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
+                raise TransientAPIError(f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429)
 
-        if response.status_code == 400 and is_content_refusal(response.text):
-            raise ContentRefusedError(f"Content refused by upstream filter (400) — {response.text[:300]}")
+            if response.status_code == 400 and is_content_refusal(response.text):
+                raise ContentRefusedError(f"Content refused by upstream filter (400) — {response.text[:300]}")
 
-        if response.status_code == 400 and not self._degraded_format:
-            if payload.get("response_format", {}).get("type") == "json_schema":
-                logger.warning(
-                    f"{self.req_prefix}400 with json_schema — degrading to json_object: {response.text[:300]}"
-                )
-                payload["response_format"] = {"type": "json_object"}
-                self._remember_degraded_format()
-                raise TransientAPIError("Degrading json_schema to json_object", status_code=400)
-            if "output_config" in payload:
-                # Structured outputs are not available on every Anthropic model, and there is no
-                # json_object tier to step down to. Drop the constraint and let the caller's JSON
-                # system prompt carry it — which is exactly the behaviour before it was added.
-                logger.warning(f"{self.req_prefix}400 with output_config — dropping structured output")
-                payload.pop("output_config")
-                self._remember_degraded_format()
-                raise TransientAPIError("Dropping unsupported output_config", status_code=400)
+            # Settling the output format is not a transient failure, so it does not spend one of the
+            # three attempts or wait out a backoff: the next form is sent at once. Each step can
+            # happen once per client, so this loop ends.
+            if response.status_code == 400 and self._step_down_format(payload, response.text):
+                continue
+            break
+
+        if response.status_code == 400 and not self._degraded_format and "output_config" in payload:
+            # Structured outputs are not available on every Anthropic model, and there is no
+            # json_object tier to step down to. Drop the constraint and let the caller's JSON
+            # system prompt carry it — which is exactly the behaviour before it was added.
+            logger.warning(f"{self.req_prefix}400 with output_config — dropping structured output")
+            payload.pop("output_config")
+            self._remember_degraded_format()
+            raise TransientAPIError("Dropping unsupported output_config", status_code=400)
 
         if response.status_code >= 500:
             raise TransientAPIError(f"Server error: {response.status_code}", status_code=response.status_code)
@@ -473,6 +574,8 @@ class LLMClient:
 
         if self._degraded_format:
             DEGRADED_FORMATS.add((self.provider, self.model))
+        elif self._strict_format and isinstance(payload.get("response_format"), dict):
+            STRICT_FORMATS.add((self.provider, self.model))
         return self._parse_response(response.json(), time.perf_counter() - start)
 
     def _relax_routing(self, payload: dict, detail: str) -> None:
@@ -570,8 +673,16 @@ class LLMClient:
             prompt_tokens = (usage.get("input_tokens", 0) or 0) + cached_tokens + cache_write_tokens
             completion_tokens = usage.get("output_tokens", 0) or 0
             total_tokens = prompt_tokens + completion_tokens
-            # Anthropic spells it "max_tokens"; normalize onto the OpenAI vocabulary.
-            finish_reason = "length" if data.get("stop_reason") == "max_tokens" else "stop"
+            # Anthropic spells it "max_tokens"; normalize onto the OpenAI vocabulary. Anything
+            # else is carried through rather than flattened to "stop" -- "refusal" and
+            # "model_context_window_exceeded" both used to read as a clean completion.
+            anthropic_stop = (data.get("stop_reason") or "").strip()
+            if anthropic_stop == "max_tokens":
+                finish_reason = "length"
+            elif anthropic_stop in ("refusal", "model_context_window_exceeded"):
+                finish_reason = anthropic_stop
+            else:
+                finish_reason = "stop"
             # Anthropic does not break reasoning out of output_tokens; only whether it happened.
             reasoning_tokens = None
             reasoning_present = any(b.get("type") == "thinking" for b in data.get("content", []))
@@ -650,6 +761,16 @@ class LLMClient:
         if generation_id:
             logger.info(f"{self.req_prefix}Generation {generation_id} via {upstream_provider or 'unknown'}")
 
+        verdict = classify_structured(data, finish_reason=finish_reason, content=content)
+        if verdict.refused:
+            logger.warning(
+                f"{self.req_prefix}Provider reported a refusal "
+                f"(reason={verdict.reason}{', category=' + verdict.category if verdict.category else ''}). "
+                f"Raw body logged at debug for comparison against collected samples."
+            )
+            logger.debug(f"{self.req_prefix}Refused response body: {log_payload(data)}")
+            record_refusal_outcome(self.provider, self.model, verdict, stage="llm_client")
+
         return LLMResponse(
             content=content,
             prompt_tokens=prompt_tokens,
@@ -666,4 +787,7 @@ class LLMClient:
             model_resolved=model_resolved or self.model,
             duration_ms=duration_ms,
             finish_reason=finish_reason,
+            refused=verdict.refused,
+            refusal_reason=verdict.reason if verdict.refused else "",
+            refusal_category=verdict.category,
         )

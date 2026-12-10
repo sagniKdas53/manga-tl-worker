@@ -367,11 +367,11 @@ def test_429_honours_a_larger_retry_after_header(mock_post, no_retry_sleep):
 
 
 @patch("worker.services.llm_client.requests.post")
-def test_400_degrades_json_schema_to_json_object_and_succeeds(mock_post, no_retry_sleep):
-    """The degradation mutates `payload` in place, so recorded call args all alias the final dict.
+def test_400_tries_the_strict_schema_then_json_object(mock_post, no_retry_sleep):
+    """The step-down mutates `payload` in place, so recorded call args all alias the final dict.
 
-    Deep-copying inside the side effect is the only way to prove the *first* attempt really carried
-    json_schema — asserting on mock_post.call_args_list here would silently pass either way.
+    Deep-copying inside the side effect is the only way to prove what each attempt really carried
+    -- asserting on mock_post.call_args_list here would silently pass either way.
     """
     sent: list[dict] = []
 
@@ -381,7 +381,7 @@ def test_400_degrades_json_schema_to_json_object_and_succeeds(mock_post, no_retr
 
     def record(*_args, **kwargs):
         sent.append(copy.deepcopy(kwargs["json"]))
-        return bad if len(sent) == 1 else good
+        return bad if len(sent) < 3 else good
 
     mock_post.side_effect = record
 
@@ -392,15 +392,24 @@ def test_400_degrades_json_schema_to_json_object_and_succeeds(mock_post, no_retr
     )
 
     assert res is not None and res.content == "ok"
-    assert len(sent) == 2
-    assert sent[0]["response_format"]["type"] == "json_schema"
-    assert sent[1]["response_format"] == {"type": "json_object"}
+    assert len(sent) == 3
+    assert sent[0]["response_format"]["json_schema"]["schema"] == {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+    }
+    strict = sent[1]["response_format"]["json_schema"]["schema"]
+    assert strict["additionalProperties"] is False
+    assert strict["required"] == ["a"]
+    assert strict["properties"]["a"]["type"] == ["string", "null"]
+    assert sent[2]["response_format"] == {"type": "json_object"}
+    assert ("openrouter", "m") in llm_client.DEGRADED_FORMATS
+    assert ("openrouter", "m") not in llm_client.STRICT_FORMATS
 
 
 @patch("worker.services.llm_client.requests.post")
 def test_a_schema_downgrade_is_remembered_for_the_next_client(mock_post, no_retry_sleep):
     """AUDIT-W15 (manga-tl#193): a client is built per call, so the downgrade has to outlive it.
-    Otherwise every request to a model that rejects json_schema pays one failed call first."""
+    Otherwise every request to a model that rejects json_schema pays failed calls first."""
     sent: list[dict] = []
 
     bad = MagicMock(status_code=400, text="unsupported response_format")
@@ -409,26 +418,26 @@ def test_a_schema_downgrade_is_remembered_for_the_next_client(mock_post, no_retr
 
     def record(*_args, **kwargs):
         sent.append(copy.deepcopy(kwargs["json"]))
-        return bad if len(sent) == 1 else good
+        return bad if len(sent) < 3 else good
 
     mock_post.side_effect = record
     schema = {"type": "object", "properties": {"a": {"type": "string"}}}
 
     first = LLMClient(provider="openrouter", api_key="k", model="m")
     assert first.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema) is not None
-    assert len(sent) == 2
+    assert len(sent) == 3
 
     second = LLMClient(provider="openrouter", api_key="k", model="m")
     assert second.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema) is not None
-    # One call, straight to plain JSON: no second failed json_schema attempt.
-    assert len(sent) == 3
-    assert sent[2]["response_format"] == {"type": "json_object"}
-    assert sent[2]["plugins"] == [{"id": "response-healing"}]
+    # One call, straight to plain JSON: no failed json_schema attempts this time.
+    assert len(sent) == 4
+    assert sent[3]["response_format"] == {"type": "json_object"}
+    assert sent[3]["plugins"] == [{"id": "response-healing"}]
 
-    # Another model on the same provider still gets the schema.
+    # Another model on the same provider still gets the schema as written.
     other = LLMClient(provider="openrouter", api_key="k", model="other")
     assert other.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema) is not None
-    assert sent[3]["response_format"]["type"] == "json_schema"
+    assert sent[4]["response_format"]["json_schema"]["schema"] == schema
 
 
 @patch("worker.services.llm_client.requests.post")
@@ -458,8 +467,8 @@ def test_an_anthropic_downgrade_is_remembered_too(mock_post, no_retry_sleep):
 
 @patch("worker.services.llm_client.requests.post")
 def test_a_downgrade_that_also_fails_is_not_remembered(mock_post, no_retry_sleep):
-    """A 400 can have other causes (a bad message, a size limit). If plain JSON fails the same
-    way, the schema was not the problem, so later clients must still try json_schema first."""
+    """A 400 can have other causes (a bad message, a size limit). If every form fails the same
+    way, the schema was not the problem, so later clients must still try it as written first."""
     sent: list[dict] = []
 
     def record(*_args, **kwargs):
@@ -471,13 +480,117 @@ def test_a_downgrade_that_also_fails_is_not_remembered(mock_post, no_retry_sleep
 
     client = LLMClient(provider="openrouter", api_key="k", model="m")
     assert client.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema) is None
-    assert len(sent) == 2
-    assert sent[1]["response_format"] == {"type": "json_object"}
+    assert len(sent) == 3
+    assert sent[2]["response_format"] == {"type": "json_object"}
     assert ("openrouter", "m") not in llm_client.DEGRADED_FORMATS
+    assert ("openrouter", "m") not in llm_client.STRICT_FORMATS
 
     again = LLMClient(provider="openrouter", api_key="k", model="m")
     again.complete(messages=[{"role": "user", "content": "Hi"}], response_schema=schema)
-    assert sent[2]["response_format"]["type"] == "json_schema"
+    assert sent[3]["response_format"]["json_schema"]["schema"] == schema
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_host_that_accepts_the_strict_form_keeps_getting_it(mock_post, no_retry_sleep):
+    """Meta's and Google's hosts reject open objects and optional keys outright. They must get the
+    strict form, not plain JSON mode -- there the model invents its own key names -- and later
+    calls must send it first rather than pay a 400 each time."""
+    sent: list[dict] = []
+    bad = MagicMock(status_code=400, text="'additionalProperties' is required to be supplied")
+    good = MagicMock(status_code=200)
+    good.json.return_value = {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+    def record(*_args, **kwargs):
+        sent.append(copy.deepcopy(kwargs["json"]))
+        return bad if len(sent) == 1 else good
+
+    mock_post.side_effect = record
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}, "required": []}
+
+    assert LLMClient(provider="openrouter", api_key="k", model="m").complete(
+        messages=[{"role": "user", "content": "Hi"}], response_schema=schema
+    )
+    assert len(sent) == 2
+    assert sent[1]["response_format"]["type"] == "json_schema"
+    assert sent[1]["response_format"]["json_schema"]["schema"]["additionalProperties"] is False
+    assert ("openrouter", "m") in llm_client.STRICT_FORMATS
+    assert llm_client.response_format_for("openrouter", "m") == "strict"
+
+    assert LLMClient(provider="openrouter", api_key="k", model="m").complete(
+        messages=[{"role": "user", "content": "Hi"}], response_schema=schema
+    )
+    assert len(sent) == 3, "the strict form goes first now, with no failed attempt before it"
+    assert sent[2]["response_format"]["json_schema"]["schema"]["additionalProperties"] is False
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_schema_already_strict_goes_straight_to_json_object(mock_post, no_retry_sleep):
+    """The QA schemas are already in strict form. Re-sending them unchanged would waste a call."""
+    from worker.handlers.qa import QA_JSON_SCHEMA
+
+    assert llm_client.strict_json_schema(QA_JSON_SCHEMA) == QA_JSON_SCHEMA
+    sent: list[dict] = []
+    good = MagicMock(status_code=200)
+    good.json.return_value = {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+    def record(*_args, **kwargs):
+        sent.append(copy.deepcopy(kwargs["json"]))
+        return MagicMock(status_code=400, text="nope") if len(sent) == 1 else good
+
+    mock_post.side_effect = record
+    assert LLMClient(provider="openrouter", api_key="k", model="m").complete(
+        messages=[{"role": "user", "content": "Hi"}], response_schema=QA_JSON_SCHEMA
+    )
+    assert [c["response_format"]["type"] for c in sent] == ["json_schema", "json_object"]
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_settling_the_format_does_not_spend_the_retry_budget(mock_post, no_retry_sleep):
+    """Three attempts are for transient failures. Two format steps used to eat two of them, so a
+    rate limit on the form that finally worked had no attempt left."""
+    good = MagicMock(status_code=200)
+    good.json.return_value = {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+    limited = MagicMock(status_code=429, headers={})
+    replies = [MagicMock(status_code=400, text="x"), MagicMock(status_code=400, text="x"), limited, limited, good]
+    mock_post.side_effect = replies
+
+    res = LLMClient(provider="openrouter", api_key="k", model="m").complete(
+        messages=[{"role": "user", "content": "Hi"}],
+        response_schema={"type": "object", "properties": {"a": {"type": "string"}}},
+    )
+    assert res is not None and res.content == "ok"
+    assert mock_post.call_count == 5
+
+
+def test_the_strict_form_keeps_required_fields_and_nests():
+    schema = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "score": {"type": "number", "minimum": 0},
+                        "mood": {"type": "string", "enum": ["calm", "angry"]},
+                    },
+                    "required": ["id"],
+                },
+            }
+        },
+        "required": ["items"],
+    }
+    strict = llm_client.strict_json_schema(schema)
+    inner = strict["properties"]["items"]["items"]
+    assert inner["required"] == ["id", "score", "mood"]
+    assert inner["additionalProperties"] is False
+    assert inner["properties"]["id"] == {"type": "string"}, "a required field stays non-null"
+    assert inner["properties"]["score"] == {"type": ["number", "null"], "minimum": 0}
+    assert inner["properties"]["mood"]["enum"] == ["calm", "angry", None]
+    assert strict["additionalProperties"] is False
+    assert "additionalProperties" not in schema, "the original is left alone"
+    assert llm_client.strict_json_schema(strict) == strict
 
 
 @patch("worker.services.llm_client.requests.post")
