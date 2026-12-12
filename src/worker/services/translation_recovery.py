@@ -118,6 +118,22 @@ def ordinary_alternates(job_data: dict, provider: str, primary: str, fallback_ta
     return seen
 
 
+def eligible_alternate(
+    provider: str, declined_model: str, alternates: list[str], use_fallback_models: bool
+) -> tuple[str, str] | None:
+    """The first distinct eligible refusal alternate for a model on ``provider``, or None.
+
+    Eligible: fallbacks on, the provider not parked, and a model other than ``declined_model``.
+    The list sets preference, not permission: only this one is ever used for a region.
+    """
+    if not use_fallback_models or is_provider_auth_parked(provider):
+        return None
+    for model in alternates:
+        if model != declined_model:
+            return (provider, model)
+    return None
+
+
 @dataclass
 class Region:
     """Where one region stands on the ladder."""
@@ -213,6 +229,9 @@ class Settings:
     max_batch_size: int
     request_id: str
     concurrency: int
+    # How the first request is made: FULL (the page's context, the automatic path) or BARE (a
+    # manual "No context" redo: one bare request per region, whose decline is already final).
+    initial_mode: str = "full"
 
 
 class Ladder:
@@ -231,15 +250,9 @@ class Ladder:
 
     def _eligible_alternate(self, declined_by: tuple[str, str]) -> tuple[str, str] | None:
         """The first distinct eligible refusal alternate, or None."""
-        if not self.s.use_fallback_models:
-            return None
-        provider = self.s.provider
-        if is_provider_auth_parked(provider):
-            return None
-        for model in self.s.refusal_alternates:
-            if model != declined_by[1]:
-                return (provider, model)
-        return None
+        return eligible_alternate(
+            self.s.provider, declined_by[1], self.s.refusal_alternates, self.s.use_fallback_models
+        )
 
     def _next_actions(self) -> list[Request]:
         """Group every region with pending work into the next round's requests."""
@@ -497,7 +510,14 @@ class Ladder:
 
     def run(self) -> dict[str, Region]:
         primary = (self.s.provider, self.s.primary)
-        self._run([Request(primary, FULL, INITIAL, chunk) for chunk in self.chunks if chunk])
+        if self.s.initial_mode == BARE:
+            # A bare first request spends the region's one automatic bare request: a decline on it
+            # is final, and a format failure has no bare retry left.
+            for region in self.regions.values():
+                region.bare_spent = True
+            self._run([Request(primary, BARE, INITIAL, [r]) for chunk in self.chunks for r in chunk])
+        else:
+            self._run([Request(primary, FULL, INITIAL, chunk) for chunk in self.chunks if chunk])
         failover = [r for r in self.regions.values() if r.pending == "failover"]
         target = self.s.credential_failover() if failover and self.s.credential_failover else None
         for region in failover:
@@ -616,6 +636,7 @@ __all__ = [
     "Ladder",
     "Region",
     "Settings",
+    "eligible_alternate",
     "ordinary_alternates",
     "refusal_alternates",
 ]

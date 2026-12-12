@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 
 from PIL import Image
 
+from tests.redo_models import REFUSE, scripted_redo
 from worker.handlers.qa_re_ocr import process_qa_re_ocr
 from worker.handlers.redo import process_region_redo
 
@@ -69,70 +70,58 @@ def test_process_region_redo_ocr(mock_post, mock_get, mock_perform_ocr, mock_dow
     assert payload["detectedLanguage"] == "en"
 
 
-@patch("worker.handlers.redo.download_image")
-@patch("worker.handlers.redo.translate_text")
-@patch("worker.handlers.redo.requests.get")
-@patch("worker.handlers.redo.requests.post")
-def test_process_region_redo_translation(mock_post, mock_get, mock_translate, mock_download):
-    mock_image_info = {
+def _translation_page(**extra):
+    res = MagicMock()
+    res.status_code = 200
+    res.json.return_value = {
         "id": "image-uuid-1",
         "storagePath": "originals/page1.png",
-        "ocrRegions": [
-            {
-                "id": "region-uuid-1",
-                "text": "こんにちは",
-                "detectedLanguage": "ja",
-            }
-        ],
+        "ocrRegions": [{"id": "region-uuid-1", "text": "こんにちは", "detectedLanguage": "ja"}],
+        **extra,
     }
-    mock_get_res = MagicMock()
-    mock_get_res.status_code = 200
-    mock_get_res.json.return_value = mock_image_info
-    mock_get.return_value = mock_get_res
+    return res
 
-    mock_download.return_value = get_dummy_image_bytes()
-    mock_translate.return_value = "Hello"
 
-    mock_post_res = MagicMock()
-    mock_post_res.status_code = 200
-    mock_post.return_value = mock_post_res
-
-    job_data = {
+def _redo_job(**extra):
+    return {
         "imageId": "image-uuid-1",
         "regionId": "region-uuid-1",
         "redoType": "translation",
+        "tlProvider": "openrouter",
+        "tlModel": "P",
+        "tlModelList": [],
+        **extra,
     }
-    process_region_redo(job_data)
+
+
+@patch("worker.handlers.redo.download_image")
+@patch("worker.handlers.redo.requests.get")
+@patch("worker.handlers.redo.requests.post")
+def test_process_region_redo_translation(mock_post, mock_get, mock_download):
+    mock_get.return_value = _translation_page()
+    mock_download.return_value = get_dummy_image_bytes()
+    mock_post.return_value = MagicMock(status_code=200)
+
+    with scripted_redo({("P", "full"): "Hello"}) as models:
+        process_region_redo(_redo_job())
 
     mock_get.assert_called_once()
-    mock_translate.assert_called_once_with(
-        "こんにちは",
-        source_lang="ja",
-        target_lang="en",
-        request_id=mock_translate.call_args[1]["request_id"],
-        use_fallback_models=True,
-        provider=None,
-        model=None,
-        context_str=None,
-        start_at_fallback=False,
-        # The dict translate_text fills in with the reason nothing came back, so a refused redo
-        # can say so instead of looking like a redo that silently did nothing. Empty here
-        # because this redo succeeded.
-        outcome={},
-    )
+    # One contextual request to the job's own model, in the job's languages.
+    assert models.asked == [("P", "full")]
+    assert models.last_batch_kwargs["source_lang"] == "ja"
+    assert models.last_batch_kwargs["target_lang"] == "en"
     # A successful redo reports its text and says the redo was a translation, so the backend can
     # tell which job the callback belongs to without inferring it from the payload's shape.
-    payload = mock_post.call_args[1]["json"]
-    assert payload["redoType"] == "translation"
-    assert payload["translatedText"] == "Hello"
-    assert payload["translationFailed"] is False
-
     mock_post.assert_called_once()
     post_args, post_kwargs = mock_post.call_args
     assert "region-uuid-1/callback" in post_args[0]
     payload = post_kwargs["json"]
+    assert payload["redoType"] == "translation"
     assert payload["translatedText"] == "Hello"
     assert payload["translationFailed"] is False
+    assert payload["modelIdentifier"] == "openrouter/P"
+    assert payload["contextMode"] == "full"
+    assert payload["recovery"]["dispatches"]
 
 
 @patch("worker.handlers.qa_re_ocr.download_image")
@@ -247,39 +236,27 @@ def test_region_redo_ocr_reports_what_it_spent(mock_post, mock_get, mock_perform
 
 
 @patch("worker.handlers.redo.download_image")
-@patch("worker.handlers.redo.translate_text")
 @patch("worker.handlers.redo.requests.get")
 @patch("worker.handlers.redo.requests.post")
-def test_region_redo_translation_still_reports_its_cost(mock_post, mock_get, mock_translate, mock_download):
+def test_region_redo_translation_still_reports_its_cost(mock_post, mock_get, mock_download):
     """The cost attach moved out of the translation branch to cover both; translation must not have
     lost it on the way."""
     from worker.config import reset_stage, set_stage
     from worker.utils.rate_limit import record_llm_call, reset_job_costs
 
-    mock_get_res = MagicMock()
-    mock_get_res.status_code = 200
-    mock_get_res.json.return_value = {
-        "id": "image-uuid-1",
-        "storagePath": "originals/page1.png",
-        "ocrRegions": [{"id": "region-uuid-1", "text": "となにぬ", "detectedLanguage": "ja"}],
-    }
-    mock_get.return_value = mock_get_res
+    mock_get.return_value = _translation_page()
     mock_download.return_value = get_dummy_image_bytes()
+    mock_post.return_value = MagicMock(status_code=200)
 
-    def translate(*_args, **_kwargs):
+    def answer(outcome):
         record_llm_call("openai/gpt-5.6-luna", 500, 40, provider="openrouter", authoritative_cost=0.00022)
-        return "Was it really that big...?"
-
-    mock_translate.side_effect = translate
-
-    mock_post_res = MagicMock()
-    mock_post_res.status_code = 200
-    mock_post.return_value = mock_post_res
+        return '{"translations": [{"id": "region-uuid-1", "translation": "Filler line."}]}'
 
     reset_job_costs()
     stage_token = set_stage("region-redo-tl")
     try:
-        process_region_redo({"imageId": "image-uuid-1", "regionId": "region-uuid-1", "redoType": "translation"})
+        with scripted_redo({("P", "full"): answer}):
+            process_region_redo(_redo_job())
     finally:
         reset_stage(stage_token)
 
@@ -331,114 +308,75 @@ def test_a_merged_block_shows_the_translator_its_pieces():
 
 
 @patch("worker.handlers.redo.download_image")
-@patch("worker.handlers.redo.translate_text")
 @patch("worker.handlers.redo.requests.get")
 @patch("worker.handlers.redo.requests.post")
-def test_a_failed_translation_redo_reports_no_text(mock_post, mock_get, mock_translate, mock_download):
+def test_a_failed_translation_redo_reports_no_text(mock_post, mock_get, mock_download):
     """The payload must not carry a null `translatedText`.
 
     The backend keeps the region's previous translation when a redo produced nothing, and it
     decides that from the absence of the key. Sending `translatedText: null` is what used to
     null a good translation and clear `translation_failed` in the same statement.
     """
-    mock_get_res = MagicMock()
-    mock_get_res.status_code = 200
-    mock_get_res.json.return_value = {
-        "id": "image-uuid-1",
-        "storagePath": "originals/page1.png",
-        "ocrRegions": [{"id": "region-uuid-1", "text": "こんにちは", "detectedLanguage": "ja"}],
-    }
-    mock_get.return_value = mock_get_res
+    mock_get.return_value = _translation_page()
     mock_download.return_value = get_dummy_image_bytes()
-    mock_translate.return_value = None
-    mock_post_res = MagicMock()
-    mock_post_res.status_code = 200
-    mock_post.return_value = mock_post_res
+    mock_post.return_value = MagicMock(status_code=200)
 
-    process_region_redo({"imageId": "image-uuid-1", "regionId": "region-uuid-1", "redoType": "translation"})
+    with scripted_redo({}) as models:  # every request times out
+        process_region_redo(_redo_job())
 
+    assert models.asked == [("P", "full")]
     payload = mock_post.call_args[1]["json"]
     assert "translatedText" not in payload
     assert payload["translationFailed"] is True
+    assert payload["failureReason"] == "unavailable"
     assert payload["redoType"] == "translation"
 
 
 @patch("worker.handlers.redo.download_image")
-@patch("worker.handlers.redo.translate_text")
 @patch("worker.handlers.redo.requests.get")
 @patch("worker.handlers.redo.requests.post")
-def test_redo_honours_target_language_and_fallback_switch(mock_post, mock_get, mock_translate, mock_download):
+def test_redo_honours_target_language_and_fallback_switch(mock_post, mock_get, mock_download):
     """Both were ignored: a non-English series was redone into English, and the fallback ladder
     ran even for a chapter with "Use Fallback Models" switched off."""
-    mock_get_res = MagicMock()
-    mock_get_res.status_code = 200
-    mock_get_res.json.return_value = {
-        "id": "image-uuid-1",
-        "storagePath": "originals/page1.png",
-        "ocrRegions": [{"id": "region-uuid-1", "text": "こんにちは", "detectedLanguage": "ja"}],
-    }
-    mock_get.return_value = mock_get_res
+    mock_get.return_value = _translation_page()
     mock_download.return_value = get_dummy_image_bytes()
-    mock_translate.return_value = "Hola"
-    mock_post_res = MagicMock()
-    mock_post_res.status_code = 200
-    mock_post.return_value = mock_post_res
+    mock_post.return_value = MagicMock(status_code=200)
 
-    process_region_redo(
-        {
-            "imageId": "image-uuid-1",
-            "regionId": "region-uuid-1",
-            "redoType": "translation",
-            "targetLanguage": "es",
-            "useFallbackModels": False,
-        }
-    )
+    job = _redo_job(targetLanguage="es", useFallbackModels=False, tlRefusalFallbackModels=["F"])
+    with scripted_redo({("P", "full"): REFUSE, ("P", "bare"): REFUSE}) as models:
+        process_region_redo(job)
 
-    kwargs = mock_translate.call_args[1]
-    assert kwargs["target_lang"] == "es"
-    assert kwargs["use_fallback_models"] is False
+    assert models.last_batch_kwargs["target_lang"] == "es"
+    assert models.last_bare_kwargs["target_lang"] == "es"
+    # Fallbacks off: the configured alternate F is never asked; the primary's own bare is the
+    # only recovery.
+    assert models.asked == [("P", "full"), ("P", "bare")]
+    payload = mock_post.call_args[1]["json"]
+    assert payload["failureReason"] == "refused"
 
 
 @patch("worker.handlers.redo.download_image")
-@patch("worker.handlers.redo.translate_text")
 @patch("worker.handlers.redo.requests.get")
 @patch("worker.handlers.redo.requests.post")
-def test_bare_redo_sends_no_page_context(mock_post, mock_get, mock_translate, mock_download):
+def test_bare_redo_sends_no_page_context(mock_post, mock_get, mock_download):
     """ "Bare" is the cheapest test of whether the prompt's breadth is what a model objects to:
-    the instruction and the region's own source text, and nothing else."""
-    mock_get_res = MagicMock()
-    mock_get_res.status_code = 200
-    mock_get_res.json.return_value = {
-        "id": "image-uuid-1",
-        "storagePath": "originals/page1.png",
-        "seriesTitle": "A Series",
-        "ocrRegions": [
+    the instruction and the region's own source text, and nothing else. One request; its decline
+    is final."""
+    mock_get.return_value = _translation_page(
+        seriesTitle="A Series",
+        ocrRegions=[
             {"id": "region-uuid-1", "text": "こんにちは", "detectedLanguage": "ja"},
             {"id": "region-uuid-2", "text": "さようなら", "detectedLanguage": "ja", "translatedText": "Bye"},
         ],
-    }
-    mock_get.return_value = mock_get_res
-    mock_download.return_value = get_dummy_image_bytes()
-    mock_translate.return_value = "Hello"
-    mock_post_res = MagicMock()
-    mock_post_res.status_code = 200
-    mock_post.return_value = mock_post_res
-
-    process_region_redo(
-        {
-            "imageId": "image-uuid-1",
-            "regionId": "region-uuid-1",
-            "redoType": "translation",
-            "bareContext": True,
-            "startAtFallback": True,
-        }
     )
+    mock_download.return_value = get_dummy_image_bytes()
+    mock_post.return_value = MagicMock(status_code=200)
 
-    kwargs = mock_translate.call_args[1]
-    assert kwargs["context_str"] is None
-    assert kwargs["start_at_fallback"] is True
+    with scripted_redo({("P", "bare"): REFUSE}) as models:
+        process_region_redo(_redo_job(bareContext=True, tlRefusalFallbackModels=["F"]))
 
-    # And with the flag off, the page's other lines do travel.
-    mock_translate.reset_mock()
-    process_region_redo({"imageId": "image-uuid-1", "regionId": "region-uuid-1", "redoType": "translation"})
-    assert mock_translate.call_args[1]["context_str"] is not None
+    assert models.asked == [("P", "bare")]
+    payload = mock_post.call_args[1]["json"]
+    assert payload["translationFailed"] is True
+    assert payload["failureReason"] == "refused"
+    assert payload["refusalDetail"] == "fixture decline"

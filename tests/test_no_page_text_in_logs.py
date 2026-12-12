@@ -9,6 +9,7 @@ import json
 import logging
 from unittest.mock import MagicMock, patch
 
+from tests.redo_models import scripted_redo
 from worker.handlers.redo import process_region_redo
 from worker.handlers.translation import process_translation
 from worker.services.translation import is_valid_translation, parse_and_validate_batch, translate_text
@@ -90,13 +91,14 @@ def test_validation_and_parse_failures_log_lengths_not_text(caplog):
     assert SOURCE not in logged and TRANSLATION not in logged
 
 
-@patch("worker.handlers.redo.translate_text", return_value=TRANSLATION)
 @patch("worker.handlers.redo.download_image", return_value=b"")
 @patch("worker.handlers.redo.requests")
-def test_a_region_redo_logs_no_text(requests_mock, _download, _translate, caplog):
+def test_a_region_redo_logs_no_text(requests_mock, _download, caplog):
     caplog.set_level(logging.INFO)
     requests_mock.get.return_value = MagicMock(status_code=200, json=MagicMock(return_value=_image_info()))
-    process_region_redo({"imageId": "img-1", "regionId": "r-ok", "redoType": "translation", "jobId": "j"})
+    job = {"imageId": "img-1", "regionId": "r-ok", "redoType": "translation", "jobId": "j"}
+    with scripted_redo({("P", "full"): TRANSLATION}):
+        process_region_redo({**job, "tlProvider": "openrouter", "tlModel": "P"})
     posted = requests_mock.post.call_args.kwargs["json"]
     assert posted["translatedText"] == TRANSLATION
     logged = _ordinary(caplog)

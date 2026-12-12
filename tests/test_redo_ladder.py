@@ -1,0 +1,143 @@
+"""A manual region redo walks the same refusal ladder as the page translation (refusal plan §1, §4).
+
+Each case scripts what the primary P and the refusal alternate F answer, and asserts the requests
+in order: model and context mode. Source texts are made-up filler.
+"""
+
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from tests.redo_models import REFUSE, scripted_redo
+from worker.handlers.redo import NO_ALTERNATE, process_region_redo
+
+PAGE = {
+    "id": "img-1",
+    "storagePath": "originals/page1.png",
+    "seriesMetadata": {"title": "Tests", "originalLanguage": "ja"},
+    "ocrRegions": [
+        {"id": "r1", "text": "あいうえお", "detectedLanguage": "ja", "bubbleReadingOrder": 1},
+        {"id": "r2", "text": "かきくけこ", "detectedLanguage": "ja", "bubbleReadingOrder": 2},
+    ],
+}
+
+
+def _job(**extra):
+    return {
+        "imageId": "img-1",
+        "regionId": "r1",
+        "redoType": "translation",
+        "tlProvider": "openrouter",
+        "tlModel": "P",
+        "tlModelList": [],
+        "tlRefusalFallbackModels": ["F", "G"],
+        **extra,
+    }
+
+
+@pytest.fixture
+def backend():
+    with (
+        patch("worker.handlers.redo.requests") as requests_mock,
+        patch("worker.handlers.redo.download_image", return_value=b""),
+    ):
+        requests_mock.get.return_value = MagicMock(status_code=200, json=MagicMock(return_value=PAGE))
+        requests_mock.post.return_value = MagicMock(status_code=200)
+        yield requests_mock
+
+
+def _callback(backend):
+    backend.post.assert_called_once()
+    return backend.post.call_args.kwargs["json"]
+
+
+def test_default_redo_takes_the_decline_path(backend):
+    """Primary with context, its decline to the first alternate with context, then that alternate
+    bare. Never G: the list sets preference, and one alternate is used per region."""
+    plan = {("P", "full"): REFUSE, ("F", "full"): REFUSE, ("F", "bare"): "Filler line."}
+    with scripted_redo(plan) as models:
+        process_region_redo(_job())
+    assert models.asked == [("P", "full"), ("F", "full"), ("F", "bare")]
+    payload = _callback(backend)
+    assert payload["translatedText"] == "Filler line."
+    assert payload["modelIdentifier"] == "openrouter/F"
+    assert payload["contextMode"] == "bare"
+    assert payload["recovery"]["recoveries"]["same_alternate_bare"] == 1
+
+
+def test_default_redo_sends_page_context(backend):
+    with scripted_redo({("P", "full"): "Filler line."}) as models:
+        process_region_redo(_job())
+    (_, _, context) = models.calls[0]
+    assert "Series Title: Tests" in context
+    assert "かきくけこ" in context  # the sibling line, not the region itself
+    assert _callback(backend)["contextMode"] == "full"
+
+
+def test_decline_with_no_alternate_falls_to_the_primary_bare(backend):
+    with scripted_redo({("P", "full"): REFUSE, ("P", "bare"): "Filler line."}) as models:
+        process_region_redo(_job(tlRefusalFallbackModels=[]))
+    assert models.asked == [("P", "full"), ("P", "bare")]
+    assert _callback(backend)["translatedText"] == "Filler line."
+
+
+def test_a_timeout_is_not_a_decline(backend):
+    """No content decision was made, so no alternate is asked."""
+    with scripted_redo({}) as models:
+        process_region_redo(_job())
+    assert models.asked == [("P", "full")]
+    assert _callback(backend)["failureReason"] == "unavailable"
+
+
+def test_start_at_fallback_skips_the_primary(backend):
+    plan = {("F", "full"): REFUSE, ("F", "bare"): REFUSE}
+    with scripted_redo(plan, reason="alternate's reason") as models:
+        process_region_redo(_job(startAtFallback=True))
+    assert models.asked == [("F", "full"), ("F", "bare")]
+    payload = _callback(backend)
+    assert payload["translationFailed"] is True
+    assert payload["failureReason"] == "refused"
+    assert payload["refusalDetail"] == "alternate's reason"
+
+
+def test_start_at_fallback_skips_an_alternate_equal_to_the_primary(backend):
+    with scripted_redo({("G", "full"): "Filler line."}) as models:
+        process_region_redo(_job(startAtFallback=True, tlRefusalFallbackModels=["P", "G"]))
+    assert models.asked == [("G", "full")]
+    assert _callback(backend)["modelIdentifier"] == "openrouter/G"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"tlRefusalFallbackModels": []},
+        {"tlRefusalFallbackModels": ["P"]},
+        {"useFallbackModels": False},
+    ],
+    ids=["empty-list", "only-the-primary", "fallbacks-off"],
+)
+def test_another_model_with_none_eligible_asks_nobody(backend, extra):
+    """The primary is never quietly asked in the alternate's place."""
+    with scripted_redo({}) as models:
+        process_region_redo(_job(startAtFallback=True, **extra))
+    assert models.asked == []
+    payload = _callback(backend)
+    assert payload["translationFailed"] is True
+    assert payload["failureReason"] == NO_ALTERNATE
+    assert "translatedText" not in payload
+    assert "recovery" not in payload
+
+
+def test_bare_on_the_alternate_is_one_request(backend):
+    with scripted_redo({("F", "bare"): REFUSE}) as models:
+        process_region_redo(_job(startAtFallback=True, bareContext=True))
+    assert models.asked == [("F", "bare")]
+    assert _callback(backend)["failureReason"] == "refused"
+
+
+def test_a_parked_provider_has_no_eligible_alternate(backend):
+    parked = patch("worker.services.translation_recovery.is_provider_auth_parked", return_value=True)
+    with scripted_redo({}) as models, parked:
+        process_region_redo(_job(startAtFallback=True))
+    assert models.asked == []
+    assert _callback(backend)["failureReason"] == NO_ALTERNATE
