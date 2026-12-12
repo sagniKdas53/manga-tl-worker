@@ -165,7 +165,10 @@ def process_region_redo(job_data):
                 callback_payload["text"] = text
                 callback_payload["confidence"] = confidence
                 callback_payload["detectedLanguage"] = detected_lang
-                logger.info(f"[Region Redo] Redo OCR success: '{text}' (conf={confidence}, lang={detected_lang})")
+                logger.info(
+                    f"[Region Redo] Redo OCR done for {region_id} (len={len(text or '')}, conf={confidence}, "
+                    f"lang={detected_lang})"
+                )
         except Exception as e:
             logger.error(f"[Region Redo] Redo OCR failed: {e}")
             raise
@@ -231,7 +234,10 @@ def process_region_redo(job_data):
                     callback_payload["failureReason"] = "unreadable"
                 else:
                     callback_payload["failureReason"] = "unavailable"
-            logger.info(f"{req_prefix}Redo Translation result: '{translated}' (failed={translated is None})")
+            logger.info(
+                f"{req_prefix}Redo translation for {region_id}: failed={translated is None} "
+                f"reason={callback_payload.get('failureReason') or '-'}"
+            )
         except Exception as e:
             logger.error(f"{req_prefix}Redo Translation failed: {e}")
             raise

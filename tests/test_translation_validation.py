@@ -36,3 +36,10 @@ def test_excessive_repetition_translation():
 def test_identical_translation():
     assert is_valid_translation("hello", "hello") is True
     assert is_valid_translation("こんにちは", "こんにちは") is False
+
+
+def test_repetition_the_source_has_is_kept():
+    """Laughter, a scream and SFX repeat in the source; their translations may repeat too."""
+    assert is_valid_translation("はははは", "Ha ha ha ha!") is True
+    assert is_valid_translation("いやいやいや", "No no no no") is True
+    assert is_valid_translation("ドドドドド", "DOOM DOOM DOOM DOOM") is True

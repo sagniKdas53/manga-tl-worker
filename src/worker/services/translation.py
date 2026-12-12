@@ -14,6 +14,8 @@ from worker.config import (
     log_payload,
     logger,
 )
+from worker.services.call_outcome import DECLINED, CallOutcome
+from worker.services.call_outcome import UNREADABLE as CALL_UNREADABLE
 from worker.services.llm_client import (  # noqa: F401
     PROVIDER_COOLDOWNS,
     LLMClient,
@@ -24,6 +26,7 @@ from worker.services.refusal import (  # noqa: F401  (REFUSAL_PATTERN re-exporte
     OK,
     REFUSAL_PATTERN,
     REFUSED,
+    UNREADABLE,
     Verdict,
     classify_structured,
     classify_text,
@@ -177,17 +180,35 @@ def classify_translation(translated):
     return classify_text(translated)
 
 
+# Below this many words a low unique-word ratio is a loop only when the source does not repeat.
+MIN_WORDS_FOR_REPETITION_CHECK = 30
+
+_REPEATED_SOURCE = re.compile(r"(.{1,10}?)\1+[\s!！?？…。、.~〜ーっッ-]*", re.DOTALL)
+
+
+def _source_repeats(source):
+    """True when the source itself is repetition ("はははは", "ドドドド", "いやいやいや").
+
+    Its translation may then repeat too ("Ha ha ha ha!"), and that is the line, not a loop.
+    """
+    if not source:
+        return False
+    return bool(_REPEATED_SOURCE.fullmatch(source)) or len(set(source)) / len(source) <= 0.5
+
+
 def is_valid_translation(source, translated, request_id=None):
     req_prefix = f"[{request_id}] " if request_id else ""
     if not translated:
-        logger.warning(f"{req_prefix}Validation failed reason=empty_translation source={source}")
+        logger.warning(f"{req_prefix}Validation failed reason=empty_translation source_len={len(source or '')}")
         return False
 
     translated_stripped = translated.strip()
     source_stripped = source.strip()
 
     if is_refusal(translated_stripped):
-        logger.warning(f"{req_prefix}Validation failed reason=refusal source={source} translation={translated}")
+        logger.warning(
+            f"{req_prefix}Validation failed reason=refusal source_len={len(source_stripped)} translation_len={len(translated_stripped)}"
+        )
         return False
 
     # Check forbidden phrases / boilerplate
@@ -198,20 +219,20 @@ def is_valid_translation(source, translated, request_id=None):
                 f"{req_prefix}Validation failed "
                 f"reason=contains_boilerplate "
                 f"boilerplate='{pattern}' "
-                f"source={source} "
-                f"translation={translated}"
+                f"source_len={len(source_stripped)} "
+                f"translation_len={len(translated_stripped)}"
             )
             return False
 
     # Check if translated == source for Japanese
     if contains_japanese(source_stripped) and translated_stripped == source_stripped:
-        logger.warning(f"{req_prefix}Validation failed reason=identical_to_source source={source}")
+        logger.warning(f"{req_prefix}Validation failed reason=identical_to_source source_len={len(source_stripped)}")
         return False
 
     # Check if translated is pathologically longer than source
     if len(source_stripped) <= 5 and len(translated_stripped) > len(source_stripped) * 20:
         logger.warning(
-            f"{req_prefix}Validation failed reason=pathologically_long source={source} translation={translated}"
+            f"{req_prefix}Validation failed reason=pathologically_long source_len={len(source_stripped)} translation_len={len(translated_stripped)}"
         )
         return False
 
@@ -226,8 +247,8 @@ def is_valid_translation(source, translated, request_id=None):
                 f"{req_prefix}Validation failed "
                 f"reason=cjk_leak "
                 f"cjk_ratio={cjk_ratio:.2f} "
-                f"source={source} "
-                f"translation={translated}"
+                f"source_len={len(source_stripped)} "
+                f"translation_len={len(translated_stripped)}"
             )
             return False
 
@@ -239,22 +260,25 @@ def is_valid_translation(source, translated, request_id=None):
                 f"{req_prefix}Validation failed "
                 f"reason=length_ratio_exceeded "
                 f"ratio={ratio:.1f} "
-                f"source={source} "
-                f"translation={translated}"
+                f"source_len={len(source_stripped)} "
+                f"translation_len={len(translated_stripped)}"
             )
             return False
 
-    # 3. Duplicate word detection — filter out repetition anomalies
+    # 3. Duplicate word detection — filter out repetition anomalies. Only on a long answer:
+    # "Ha ha ha ha!" and "No, no, no, no" are lines, not anomalies, and a low unique-word ratio
+    # on a short line is how laughter and SFX read. A long degenerate loop is caught before
+    # parsing by call_outcome.looks_degenerate.
     words = translated_stripped.split()
-    if len(words) >= 4:
+    if len(words) >= MIN_WORDS_FOR_REPETITION_CHECK or (len(words) >= 4 and not _source_repeats(source_stripped)):
         unique_ratio = len(set(words)) / len(words)
         if unique_ratio < 0.3:
             logger.warning(
                 f"{req_prefix}Validation failed "
                 f"reason=excessive_repetition "
                 f"unique_ratio={unique_ratio:.2f} "
-                f"source={source} "
-                f"translation={translated}"
+                f"source_len={len(source_stripped)} "
+                f"translation_len={len(translated_stripped)}"
             )
             return False
 
@@ -509,9 +533,12 @@ def parse_and_validate_batch(response_text, unmatched_regions):
         if validated:
             return validated
     except Exception as e:
+        # The reply itself stays out of ordinary logs: it is generated page text.
         logger.error(
-            f"[Translation] Failed to parse batch translation JSON response: {e}. Raw response: {log_payload(response_text)}"
+            f"[Translation] Failed to parse batch translation JSON response: {type(e).__name__} "
+            f"(reply_len={len(cleaned_text)})"
         )
+        logger.debug(f"[Translation] Unparsed batch reply: {log_payload(response_text)}")
 
     return None
 
@@ -607,26 +634,33 @@ def try_cloud_ai(
     )
     system_prompt = json_system_prompt(response_schema) if response_schema else None
     messages = [{"role": "user", "content": prompt}]
-    result = client.complete(messages, system_prompt=system_prompt, response_schema=response_schema)
-    if not result:
-        # Transient: provider error, cooldown, malformed response. Retrying may well work.
-        return None
-    verdict = (
-        Verdict(REFUSED, result.refusal_reason or "provider", result.refusal_category)
-        if result.refused
-        else classify_structured({}, expected_json=bool(response_schema), content=result.content or "")
-    )
-    if verdict.usable:
-        return result.content
+    call = client.call(messages, system_prompt=system_prompt, response_schema=response_schema)
+    return _content_of(call, outcome, stage="try_cloud_ai")
+
+
+def _content_of(call: CallOutcome, outcome: dict | None = None, *, stage: str) -> str | None:
+    """The usable text of a classified call, or None. Shared by every cloud adapter.
+
+    Only a ``produced`` call yields text. A truncated, context-exhausted, error-finished, empty or
+    degenerate reply yields nothing *before* any caller parses or heals it -- OpenRouter's
+    response-healing closes a truncated object so json.loads() succeeds, and the partial result
+    used to be applied. ``outcome`` (a dict) receives the :class:`CallOutcome` as ``"call"``, and
+    for a decline or an unreadable report a ``"verdict"`` as well, which is what the ladder above
+    branches on.
+    """
     if outcome is not None:
-        outcome["verdict"] = verdict
-    record_refusal_outcome(provider, model, verdict, stage="try_cloud_ai")
-    logger.warning(
-        f"[{request_id}] Model '{model}' on '{provider}' returned {verdict.outcome} "
-        f"(reason={verdict.reason}); treating it as no answer so the ladder moves on."
-        if request_id
-        else f"Model '{model}' on '{provider}' returned {verdict.outcome} (reason={verdict.reason})."
-    )
+        outcome["call"] = call
+    if call.produced:
+        return call.content
+    verdict = None
+    if call.kind == DECLINED:
+        verdict = Verdict(REFUSED, call.cause or "declined", call.category)
+    elif call.kind == CALL_UNREADABLE:
+        verdict = Verdict(UNREADABLE, call.cause or "unreadable")
+    if verdict is not None:
+        if outcome is not None:
+            outcome["verdict"] = verdict
+        record_refusal_outcome(call.provider, call.model, verdict, stage=stage)
     return None
 
 
@@ -679,8 +713,8 @@ def try_cloud_ai_vision(
         ]
 
     sys_prompt = system_prompt or (json_system_prompt(response_schema) if response_schema else None)
-    result = client.complete(messages, system_prompt=sys_prompt, response_schema=response_schema)
-    return result.content if result else None
+    call = client.call(messages, system_prompt=sys_prompt, response_schema=response_schema)
+    return _content_of(call, stage="try_cloud_ai_vision")
 
 
 def try_cloud_ai_vision_batch(
@@ -735,8 +769,8 @@ def try_cloud_ai_vision_batch(
     sys = system_prompt or (
         "Respond with a valid JSON object matching the requested schema." if response_schema else None
     )
-    result = client.complete(messages, system_prompt=sys, response_schema=response_schema)
-    return result.content if result else None
+    call = client.call(messages, system_prompt=sys, response_schema=response_schema)
+    return _content_of(call, stage="try_cloud_ai_vision_batch")
 
 
 def try_local_ai(prompt, text, response_schema=None, request_id=None):
@@ -816,7 +850,7 @@ def try_local_ai(prompt, text, response_schema=None, request_id=None):
         except Exception as e:
             logger.error(f"{req_prefix}Local AI connection failed for '{endpoint}': {e}")
             if "response" in locals() and response is not None and hasattr(response, "text"):
-                logger.error(f"Response text: {response.text}")
+                logger.debug(f"{req_prefix}Local AI response body: {response.text}")
 
     return None
 
@@ -854,10 +888,10 @@ def try_deepl(text, target_lang="en", request_id=None):
         if res.status_code == 200:
             res_json = res.json()
             translated = res_json["translations"][0]["text"]
-            logger.info(f"{req_prefix}DeepL Translation Success: '{translated}'")
+            logger.info(f"{req_prefix}DeepL translation succeeded (len={len(translated)})")
             return translated
         else:
-            logger.error(f"{req_prefix}DeepL API returned error: {res.status_code} - {res.text}")
+            logger.error(f"{req_prefix}DeepL API returned error: {res.status_code}")
     except Exception as e:
         logger.error(f"{req_prefix}DeepL Translation failed: {e}")
     return None
@@ -886,7 +920,7 @@ def try_google_translate(text, source_lang="auto", target_lang="en", request_id=
         if res.status_code == 200:
             data = res.json()
             translated = "".join([part[0] for part in data[0] if part[0]])
-            logger.info(f"{req_prefix}Google Translate Success: '{translated}'")
+            logger.info(f"{req_prefix}Google Translate succeeded (len={len(translated)})")
             return translated
     except Exception as e:
         logger.error(f"{req_prefix}Google Translate fallback failed: {e}")
@@ -930,62 +964,18 @@ def translate_text(
     # LOCAL_ONLY mode: when provider is a local runtime, skip all cloud tiers
     local_only = provider in ("ollama", "lmstudio")
 
-    deepl_key = os.environ.get("DEEPL_API_KEY", os.environ.get("DEEPL_KEY", "")).strip()
-
-    LANG_MAP.get(source_lang.lower(), source_lang)
     tgt_name = LANG_MAP.get(target_lang.lower(), target_lang)
     ctx_prefix = f"Context: {context_str}\n\n" if context_str else ""
     prompt = f"Translate the following text to natural {tgt_name}, maintaining its tone and context. Respond ONLY with the translated text. Do not include any tags, notes, or explanations. NEVER include romanized text, pinyin, romaji, or pronunciation guides. (e.g. BAD: 'ERUFU (ELF!)', GOOD: 'ELF!').\n\n{ctx_prefix}Text: {text}"
 
-    # Log Strategy
-    logger.info(f"{req_prefix}Translation Strategy:")
-    strategy_idx = 1
-    if not local_only:
-        if provider == "openrouter":
-            preferred = TL_CONFIG.llm_model or "meta-llama/llama-3-8b-instruct:free"
-            logger.info(f"{req_prefix}{strategy_idx}. {preferred} (OpenRouter)")
-            strategy_idx += 1
-        elif provider == "gemini":
-            logger.info(f"{req_prefix}{strategy_idx}. Gemini 2.5 Flash (Direct)")
-            strategy_idx += 1
-        elif provider == "openai":
-            openai_model = TL_CONFIG.llm_model or "gpt-4o-mini"
-            logger.info(f"{req_prefix}{strategy_idx}. {openai_model} (Direct OpenAI)")
-            strategy_idx += 1
-
-        if provider == "nvidia":
-            nvidia_model = TL_CONFIG.llm_model or "google/gemma-3n-e4b-it"
-            logger.info(f"{req_prefix}{strategy_idx}. {nvidia_model} (Nvidia)")
-            strategy_idx += 1
-        if provider == "anthropic":
-            logger.info(f"{req_prefix}{strategy_idx}. Claude 3.5 Sonnet (Direct)")
-            strategy_idx += 1
-
-    disable_local = os.environ.get("DISABLE_LOCAL_LLM", "").strip().lower() in (
-        "true",
-        "1",
-        "yes",
+    # What will actually be asked, nothing more. The banner this replaces listed rungs this function
+    # never calls (local LLM, DeepL, Google) and hardcoded models that were not the job's ("Llama
+    # :free", "Claude 3.5 Sonnet"), which is how a log default came to be read as a billed call.
+    logger.info(
+        f"{req_prefix}Single-region translation: provider={provider} model={user_model or '-'} "
+        f"context={'yes' if context_str else 'no'} start_at_fallback={start_at_fallback} "
+        f"fallback={'on' if use_fallback_models else 'off'}"
     )
-    disable_deepl = os.environ.get("DISABLE_DEEPL_TRANSLATE", "").strip().lower() in (
-        "true",
-        "1",
-        "yes",
-    )
-    disable_gt = os.environ.get("DISABLE_GOOGLE_TRANSLATE", "").strip().lower() in (
-        "true",
-        "1",
-        "yes",
-    )
-
-    if not disable_local:
-        logger.info(f"{req_prefix}{strategy_idx}. Local LLM")
-        strategy_idx += 1
-    if not local_only:
-        if deepl_key and not disable_deepl:
-            logger.info(f"{req_prefix}{strategy_idx}. DeepL")
-            strategy_idx += 1
-        if not disable_gt:
-            logger.info(f"{req_prefix}{strategy_idx}. Google Translate")
 
     if local_only:
         translated = try_local_ai(prompt, text, request_id=request_id)
@@ -1030,7 +1020,7 @@ def translate_text(
             else:
                 logger.info(f"{req_prefix}No fallback applied (model identical, or fallback disabled).")
 
-    logger.error(f"{req_prefix}All translation tiers failed for text: '{text}'")
+    logger.error(f"{req_prefix}All translation tiers failed (source_len={len(text or '')})")
     return None
 
 
@@ -1372,7 +1362,7 @@ def translate_batch_deepl(unmatched_regions, target_lang="en", request_id=None):
                 mapping[r["id"]] = translations[i]["text"]
             return mapping
         else:
-            logger.error(f"{req_prefix}DeepL API returned error: {res.status_code} - {res.text}")
+            logger.error(f"{req_prefix}DeepL API returned error: {res.status_code}")
     except Exception as e:
         logger.error(f"{req_prefix}DeepL batch translation failed: {e}")
     return None

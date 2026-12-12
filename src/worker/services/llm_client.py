@@ -25,6 +25,13 @@ from worker.config import (
     logger,
 )
 from worker.provider_config import get_config_loader, get_provider_registry
+from worker.services.call_outcome import (
+    OPERATIONAL,
+    PROVIDER_BLOCKED,
+    CallOutcome,
+    classify_response,
+    policy_code,
+)
 from worker.services.refusal import classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
 
@@ -45,33 +52,51 @@ REASONING_MAX_TOKENS = 4096
 
 
 class TransientAPIError(Exception):
-    """Raised on retryable HTTP errors (429, 5xx, timeouts)."""
+    """Raised on retryable HTTP errors (429, 5xx, timeouts).
 
-    def __init__(self, message: str, status_code: int | None = None):
+    ``cause`` is the stable code a :class:`CallOutcome` reports when the retries run out.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None, cause: str = "transient"):
         super().__init__(message)
         self.status_code = status_code
+        self.cause = cause
 
 
 class PermanentAPIError(Exception):
     """Raised on non-retryable HTTP errors (400, 401, 403, etc.)."""
 
-    pass
+    def __init__(self, message: str, status_code: int | None = None, cause: str = "client_error"):
+        super().__init__(message)
+        self.status_code = status_code
+        self.cause = cause
 
 
 class ContentRefusedError(PermanentAPIError):
-    """The upstream's content filter refused the input; the same request will be refused again."""
+    """An explicit upstream policy block. The same request will be blocked again.
+
+    Raised only on a verified policy code (see :func:`call_outcome.policy_code`), before the
+    schema step-down and before the 401/403 auth branch: a marked 403 is a verdict on this
+    request, not on the credential, so it must not park the provider for every other job.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None, code: str = ""):
+        super().__init__(message, status_code=status_code, cause=code or "policy_block")
+        self.code = code
 
 
-# Markers of an upstream moderation refusal inside an HTTP 400 body. Alibaba (the only OpenRouter
-# host for qwen3.7-flash) answers `data_inspection_failed` for images and prompt text it flags,
-# non-deterministically across identical requests. It is a 400, so it used to be mistaken for an
-# unsupported json_schema and retried once in json_object mode -- refused again, one call wasted.
-_CONTENT_REFUSAL_MARKERS = ("data_inspection_failed", "inappropriate content", "content_policy", "content policy")
+ProviderBlockedError = ContentRefusedError
 
 
 def is_content_refusal(body: str) -> bool:
-    lowered = body.lower()
-    return any(marker in lowered for marker in _CONTENT_REFUSAL_MARKERS)
+    """True when an error body carries a verified policy code. Kept under its old name.
+
+    Alibaba (the only OpenRouter host for qwen3.7-flash) answers 400 ``data_inspection_failed``,
+    non-deterministically across identical requests; it used to be mistaken for an unsupported
+    json_schema and retried in json_object mode. This used to match words in the message as well
+    ("inappropriate content", "content policy"); a word in prose is not evidence of a block.
+    """
+    return bool(policy_code(body))
 
 
 @dataclass
@@ -115,6 +140,9 @@ class LLMResponse:
     refused: bool = False
     refusal_reason: str = ""
     refusal_category: str = ""
+    # The model's own words when it declined through a structured field (OpenAI's
+    # ``message.refusal``). For the authorized review surfaces only; never logged.
+    refusal_text: str = ""
 
     @property
     def truncated(self) -> bool:
@@ -312,6 +340,8 @@ class LLMClient:
         # What a 404 from OpenRouter's routing has turned off for this client's calls: "hosts" (the
         # quantization and ignore filters), "reasoning", "require_parameters". See _relax_routing.
         self._relaxed_routing: set[str] = set()
+        # The typed result of the most recent call(); see CallOutcome.
+        self.last_outcome: CallOutcome | None = None
 
     def complete(
         self,
@@ -319,10 +349,50 @@ class LLMClient:
         system_prompt: str | None = None,
         response_schema: dict | None = None,
     ) -> LLMResponse | None:
-        """Send a completion request with retries."""
+        """Send a completion request with retries. The parsed response, or None when none came back.
+
+        Kept for callers that read the raw response. The typed result of the same call is on
+        ``self.last_outcome``; new code should call :meth:`call` and branch on its kind.
+        """
+        return self.call(messages, system_prompt=system_prompt, response_schema=response_schema).response
+
+    def _operational(self, cause: str, *, dispatched: bool, status_code: int | None = None) -> CallOutcome:
+        outcome = CallOutcome(
+            OPERATIONAL,
+            cause=cause,
+            provider=self.provider,
+            model=self.model,
+            dispatched=dispatched,
+            status_code=status_code,
+        )
+        if cause == "rate_limited":
+            outcome.retry_after = max(0.0, PROVIDER_COOLDOWNS.get(self.provider, 0.0) - time.time()) or None
+        return outcome
+
+    def call(
+        self,
+        messages: list[dict],
+        system_prompt: str | None = None,
+        response_schema: dict | None = None,
+    ) -> CallOutcome:
+        """Send a completion request and say what it came to. Never raises for a provider failure.
+
+        Classification happens here, once, for every adapter (text, vision, structured, batch,
+        redo): an explicit provider block, a decline, an unusable reply (truncated, context
+        exhausted, error finish, empty, degenerate) and operational failures all come back as
+        distinct kinds before any caller parses or heals the content. A rung skipped because its
+        provider is parked or cooling down reports ``dispatched=False``.
+        """
+        outcome = self._call(messages, system_prompt, response_schema)
+        self.last_outcome = outcome
+        if outcome.kind != "produced":
+            logger.warning(f"{self.req_prefix}LLM call {outcome.describe()}")
+        return outcome
+
+    def _call(self, messages, system_prompt, response_schema) -> CallOutcome:
         if not self.url or not self.api_key:
             logger.warning(f"{self.req_prefix}Missing URL or API key for provider '{self.provider}'")
-            return None
+            return self._operational("missing_config", dispatched=False)
 
         auth_failed_until = PROVIDER_AUTH_FAILURES.get(self.provider, 0.0)
         if time.time() < auth_failed_until:
@@ -330,13 +400,13 @@ class LLMClient:
                 f"{self.req_prefix}Skipping provider '{self.provider}' — its API key was rejected; "
                 f"not retrying for another {auth_failed_until - time.time():.0f}s."
             )
-            return None
+            return self._operational("auth_parked", dispatched=False)
 
         wait_for_cooldown(self.provider)
         cooldown_until = PROVIDER_COOLDOWNS.get(self.provider, 0.0)
         if time.time() < cooldown_until:
             logger.warning(f"{self.req_prefix}Skipping provider '{self.provider}' — still in cooldown")
-            return None
+            return self._operational("cooldown", dispatched=False)
 
         enforce_rate_limit(self.provider, self.rate_limits)
 
@@ -344,10 +414,30 @@ class LLMClient:
         self._inject_routing_and_caching(payload)
 
         try:
-            return self._execute_with_retry(payload)
+            response = self._execute_with_retry(payload)
+        except ContentRefusedError as e:
+            # A verdict on this request. No retry, no schema step-down, no auth park.
+            return CallOutcome(
+                PROVIDER_BLOCKED,
+                cause=e.code or "policy_block",
+                provider=self.provider,
+                model=self.model,
+                dispatched=True,
+                status_code=e.status_code,
+            )
         except (TransientAPIError, PermanentAPIError) as e:
-            logger.error(f"{self.req_prefix}LLM call failed for provider '{self.provider}': {e}")
-            return None
+            # The message can carry the provider's raw body, which may echo the request: codes
+            # only at warning level, the body at debug.
+            logger.error(
+                f"{self.req_prefix}LLM call failed for provider '{self.provider}': "
+                f"{type(e).__name__} cause={e.cause} status={e.status_code}"
+            )
+            logger.debug(f"{self.req_prefix}LLM failure detail: {e}")
+            return self._operational(e.cause, dispatched=True, status_code=e.status_code)
+
+        return classify_response(
+            response, provider=self.provider, model=self.model, expected_json=bool(response_schema)
+        )
 
     def _build_payload(
         self,
@@ -523,16 +613,27 @@ class LLMClient:
             try:
                 response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
             except requests.exceptions.Timeout as e:
-                raise TransientAPIError(f"Timeout: {e}") from e
+                raise TransientAPIError(f"Timeout: {e}", cause="deadline") from e
             except requests.exceptions.ConnectionError as e:
-                raise TransientAPIError(f"Connection error: {e}") from e
+                raise TransientAPIError(f"Connection error: {e}", cause="connection") from e
 
             if response.status_code == 429:
                 cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
-                raise TransientAPIError(f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429)
+                raise TransientAPIError(
+                    f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429, cause="rate_limited"
+                )
 
-            if response.status_code == 400 and is_content_refusal(response.text):
-                raise ContentRefusedError(f"Content refused by upstream filter (400) — {response.text[:300]}")
+            # An explicit policy block, on any 4xx: before the schema step-down (it would only send
+            # the same blocked content again) and before the auth branch (a marked 403 is about
+            # this request, not the key, and must not park the provider for every other job).
+            if 400 <= response.status_code < 500:
+                code = policy_code(response.text)
+                if code:
+                    raise ContentRefusedError(
+                        f"Blocked by upstream policy ({response.status_code}, {code})",
+                        status_code=response.status_code,
+                        code=code,
+                    )
 
             # Settling the output format is not a transient failure, so it does not spend one of the
             # three attempts or wait out a backoff: the next form is sent at once. Each step can
@@ -548,10 +649,12 @@ class LLMClient:
             logger.warning(f"{self.req_prefix}400 with output_config — dropping structured output")
             payload.pop("output_config")
             self._remember_degraded_format()
-            raise TransientAPIError("Dropping unsupported output_config", status_code=400)
+            raise TransientAPIError("Dropping unsupported output_config", status_code=400, cause="format_rejected")
 
         if response.status_code >= 500:
-            raise TransientAPIError(f"Server error: {response.status_code}", status_code=response.status_code)
+            raise TransientAPIError(
+                f"Server error: {response.status_code}", status_code=response.status_code, cause="upstream_error"
+            )
 
         if response.status_code == 404:
             self._relax_routing(payload, response.text)
@@ -564,13 +667,25 @@ class LLMClient:
             # makes call() short-circuit the rest of those attempts and says why, once, loudly.
             with _STATE_LOCK:
                 PROVIDER_AUTH_FAILURES[self.provider] = time.time() + AUTH_FAILURE_COOLDOWN_SECONDS
+            logger.error(
+                f"{self.req_prefix}Authentication failed for provider '{self.provider}' ({response.status_code}) — "
+                f"check its API key. Skipping this provider for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s."
+            )
             raise PermanentAPIError(
                 f"Authentication failed for provider '{self.provider}' ({response.status_code}) — check its API "
-                f"key. Skipping this provider for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s. {response.text}"
+                f"key. Skipping this provider for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s. {response.text}",
+                status_code=response.status_code,
+                cause="auth_rejected",
             )
 
+        if response.status_code == 404:
+            raise PermanentAPIError(
+                f"No compatible endpoint (404) — {response.text}", status_code=404, cause="no_compatible_endpoint"
+            )
         if response.status_code >= 400:
-            raise PermanentAPIError(f"Client error: {response.status_code} — {response.text}")
+            raise PermanentAPIError(
+                f"Client error: {response.status_code} — {response.text}", status_code=response.status_code
+            )
 
         if self._degraded_format:
             DEGRADED_FORMATS.add((self.provider, self.model))
@@ -623,7 +738,7 @@ class LLMClient:
             f"{self.req_prefix}No OpenRouter host of {self.model} passes {step or 'the routing filters'}; "
             f"retrying without {change}: {detail[:200]}"
         )
-        raise TransientAPIError(f"Retrying without OpenRouter {relax}", status_code=404)
+        raise TransientAPIError(f"Retrying without OpenRouter {relax}", status_code=404, cause="routing_relaxed")
 
     def _register_rate_limit(self, retry_after: str | None) -> float:
         """Record a 429 and return the cooldown it installs.
@@ -652,6 +767,7 @@ class LLMClient:
         # Only the OpenAI-shaped response carries these; the Anthropic branch leaves them at their
         # defaults and falls back to the local estimator.
         authoritative_cost = None
+        refusal_text = ""
         generation_id = ""
         upstream_provider = ""
         model_resolved = ""
@@ -711,6 +827,9 @@ class LLMClient:
             # Present only because _inject_routing_and_caching asks for it; absent on providers
             # that do not report a cost, which is what the estimator fallback is for.
             authoritative_cost = usage.get("cost")
+            message = choices[0].get("message") if choices else None
+            refusal_field = message.get("refusal") if isinstance(message, dict) else None
+            refusal_text = refusal_field.strip() if isinstance(refusal_field, str) else ""
             generation_id = data.get("id") or ""
             upstream_provider = data.get("provider") or ""
             model_resolved = data.get("model") or ""
@@ -790,4 +909,5 @@ class LLMClient:
             refused=verdict.refused,
             refusal_reason=verdict.reason if verdict.refused else "",
             refusal_category=verdict.category,
+            refusal_text=refusal_text if verdict.refused else "",
         )
