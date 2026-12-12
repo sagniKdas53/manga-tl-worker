@@ -1,6 +1,7 @@
 import base64
 import contextvars
 import copy
+import functools
 import hashlib
 import io
 import json
@@ -27,6 +28,7 @@ from worker.config import (
 )
 from worker.provider_config import get_config_loader
 from worker.services.job_outcome import mark_settled_by_callback
+from worker.services.qa_coverage import LOCAL, fill_coverage
 from worker.services.refusal import (
     agreeing_outputs,
     classify_structured,
@@ -51,7 +53,7 @@ logger = logging.getLogger(__name__)
 QA_VLM_MODEL_DEADLINE_S = float(os.environ.get("QA_VLM_MODEL_DEADLINE_S", "55"))
 
 
-def _ask_vlm_with_deadline(label, fn, *args):
+def _ask_vlm_with_deadline(label, fn, *args, outcome=None):
     """Run one vision QA call, giving up on it after QA_VLM_MODEL_DEADLINE_S.
 
     The call runs in its own thread, in a copy of this job's context so its cost still lands on
@@ -61,6 +63,8 @@ def _ask_vlm_with_deadline(label, fn, *args):
 
     Only cloud calls go through here. A local call holds the local-LLM lock, and an abandoned one
     would still take it after the deadline, so local models run without one.
+
+    ``outcome``, when given, gets ``"deadline": True`` for a call abandoned at the deadline.
     """
     start = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qa-vlm")
@@ -72,6 +76,8 @@ def _ask_vlm_with_deadline(label, fn, *args):
             f"[QA] VLM '{label}' gave no answer within {QA_VLM_MODEL_DEADLINE_S:.0f}s; moving on to the next model"
         )
         future.add_done_callback(lambda _f: _log_late_vlm_call(label, start))
+        if outcome is not None:
+            outcome["deadline"] = True
         return None
     except Exception as e:
         logger.error(f"[QA] VLM '{label}' failed after {time.monotonic() - start:.1f}s: {e}")
@@ -302,35 +308,6 @@ def _qa_llm_model_chain(job_data, provider):
     return [m for m in chain if not (m in seen or seen.add(m))]
 
 
-def _walk_qa_chain(chain, ask, *, label, provider, expect_json=True):
-    """Ask each model in the chain until one answers usefully. Returns (response, model).
-
-    The point of walking rather than retrying: a refusal was indistinguishable from a clean
-    answer here, because both branches only tested ``if not qa_response``. Refusal prose is
-    truthy, so the model that declined the page was never replaced -- and on a 400 the same
-    model was simply asked again.
-
-    A refusal moves to the next rung. It never crosses to another provider: the pinned provider
-    is a deliberate choice, and a refusal is not a reason to overrule it.
-    """
-    for model in chain:
-        response = ask(model)
-        if not response:
-            logger.warning(
-                f"[QA] {label} model '{model or 'provider default'}' returned nothing; trying the next rung."
-            )
-            continue
-        verdict = classify_structured({}, expected_json=expect_json, content=response)
-        if verdict.usable:
-            return response, model
-        record_refusal_outcome(provider, model, verdict, stage=f"qa_{label.lower()}")
-        logger.warning(
-            f"[QA] {label} model '{model or 'provider default'}' returned {verdict.outcome} "
-            f"(reason={verdict.reason}); routing to the next rung rather than asking it again."
-        )
-    return None, None
-
-
 def _qa_vlm_model_chain(job_data, provider):
     """Models to try, in order: the page's configured model, then the deployment's fallbacks.
 
@@ -340,10 +317,44 @@ def _qa_vlm_model_chain(job_data, provider):
     # "" stands for the provider's own qaVLM default, which _resolve_qa_model looks up.
     primary = job_data.get("qaVlmModel") or QA_CONFIG.vlm_model or ""
     chain = [primary]
-    if job_data.get("useFallbackModels", True) and QA_CONFIG.provider == provider:
-        chain += [m for m in (QA_CONFIG.vlm_model, *QA_VLM_FALLBACK_MODELS) if m]
+    same_provider = QA_CONFIG.provider == provider
+    if job_data.get("useFallbackModels", True):
+        if "qaVlmFallbackModels" in job_data:
+            # Refusal plan §4: the job's snapshot of "Vision QA models to try next", already
+            # resolved for this provider, wins -- an empty saved list included.
+            raw = job_data.get("qaVlmFallbackModels")
+            chain += [str(m).strip() for m in (raw if isinstance(raw, list) else []) if str(m or "").strip()]
+            if same_provider and QA_CONFIG.vlm_model:
+                chain.append(QA_CONFIG.vlm_model)
+        elif same_provider:
+            chain += [m for m in (QA_CONFIG.vlm_model, *QA_VLM_FALLBACK_MODELS) if m]
     seen = set()
     return [m for m in chain if not (m in seen or seen.add(m))]
+
+
+def _local_model_permitted(provider, env_key):
+    """The configured local model for the last rung, or "" when none may be used."""
+    local_model = os.environ.get(env_key, "").strip()
+    if not local_model:
+        return ""
+    disabled = os.environ.get("DISABLE_LOCAL_LLM", "").strip().lower() in ("true", "1", "yes")
+    return local_model if provider in ("ollama", "lmstudio") or not disabled else ""
+
+
+def _usable_reply(provider, model, response, *, stage, outcome, expect_json=True):
+    """The reply when it can be read as a verdict, else None with the reason left in ``outcome``.
+
+    A decline that arrived as a well-formed reply (prose, or a JSON refusal) is recorded as a
+    refusal and moves the chain on; it is never asked again on the model that gave it.
+    """
+    if not response:
+        return None
+    verdict = classify_structured({}, expected_json=expect_json, content=response)
+    if verdict.usable:
+        return response
+    record_refusal_outcome(provider, model, verdict, stage=stage)
+    outcome["refused"] = True
+    return None
 
 
 def _qa_response_integrity(results, ocr_regions):
@@ -433,7 +444,7 @@ def _judged_artifact(job_data, artifact=None, render_result=None):
     }
 
 
-def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_result=None, skipped=None):
+def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_result=None, skipped=None, stages=None):
     """Fields the backend needs to tell a complete verdict set from a truncated or stale one.
 
     The backend, not this worker, decides whether QA passed: it compares the verdicts against
@@ -444,6 +455,10 @@ def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_res
         "qaTargetIds": sorted(str(region["id"]) for region in qa_regions if region.get("id")),
         "qaResponseIntegrity": _qa_response_integrity(raw_results, qa_regions),
     }
+    if stages:
+        # Refusal plan §6: what each review stage asked, of which model, and how it ended. Codes,
+        # counts and timings only; the backend names the last rung in an incomplete QA's error.
+        accounting["qaResponseIntegrity"]["stages"] = stages
     if skipped:
         # Regions deliberately left out of vision QA (`qaSkipUncroppable`). The backend counts them
         # as accounted for and flags each for a person, instead of treating them as a gap.
@@ -678,10 +693,12 @@ def _resolve_qa_model(prov: str, api_key: str | None, user_model: str | None, ta
     return model
 
 
-def _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy):
+def _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy, outcome=None):
     """Text QA against any provider in config/providers.json."""
     model = _resolve_qa_model(prov, api_key, user_model, "qaLLM")
     if not model:
+        if outcome is not None:
+            outcome["no_model"] = True
         return None
     try:
         return try_cloud_ai(
@@ -691,16 +708,19 @@ def _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy):
             prompt,
             QA_JSON_SCHEMA,
             routing_strategy=routing_strategy,
+            **({"outcome": outcome} if outcome is not None else {}),
         )
     except Exception as e:
         logger.error(f"[QA] LLM QA via '{prov}' with model '{model}' failed: {e}")
         return None
 
 
-def _qa_cloud_vlm(prov, api_key, user_model, prompt, base64_image, routing_strategy, schema=None):
+def _qa_cloud_vlm(prov, api_key, user_model, prompt, base64_image, routing_strategy, schema=None, outcome=None):
     """Vision QA against any provider in config/providers.json."""
     model = _resolve_qa_model(prov, api_key, user_model, "qaVLM")
     if not model:
+        if outcome is not None:
+            outcome["no_model"] = True
         return None
     try:
         return try_cloud_ai_vision(
@@ -711,6 +731,7 @@ def _qa_cloud_vlm(prov, api_key, user_model, prompt, base64_image, routing_strat
             base64_image,
             schema or QA_JSON_SCHEMA,
             routing_strategy=routing_strategy,
+            **({"outcome": outcome} if outcome is not None else {}),
         )
     except Exception as e:
         logger.error(f"[QA] VLM QA via '{prov}' with model '{model}' failed: {e}")
@@ -767,6 +788,52 @@ def process_qa(job_data):
         _auto_pass_all(job_data)
 
 
+def _hybrid_text_prompt(regions_metadata, only_ids=None):
+    """The hybrid text review prompt. ``only_ids`` narrows the answer to the regions a later rung
+    is asked about; the whole page's metadata stays in the prompt for conversation flow."""
+    only_clause = ""
+    if only_ids is not None:
+        only_clause = (
+            "\nThe other regions are context only. Return results ONLY for these regionIds: "
+            f"{json.dumps(list(only_ids), ensure_ascii=False)}\n"
+        )
+    return f"""You are an expert bilingual Japanese-to-English manga translator and QA reviewer.
+Your job is to evaluate translation quality and conversation flow based on text-only metadata.
+
+For each region in the provided metadata, evaluate and check if:
+1. The English translation is accurate, natural, and contextually appropriate compared to the original Japanese OCR text.
+2. The conversation flow between dialogue regions feels coherent.
+3. The original Japanese OCR transcription was bad/inaccurate:
+   - If you can deduce the correct text, flag with ocrBad=true and provide correctedSourceText.
+   - If the OCR text is garbage (like misread sound effects) and you CANNOT deduce it, flag needsReOcr=true.
+   - If the region is completely unfixable or obscured, flag needsManualIntervention=true.
+4. The reading order/bubble sequence is incorrect (flag with orderBad=true and provide suggestedReadingOrderIndex).
+
+Status categories:
+- "passed": No correction needed. Leave "qaFeedback" empty, or a few words at most.
+- "direct_fix": If you have a better translation, output it directly. You must supply "directFix" object with correctedText. You MUST also provide detailed reasoning in "qaFeedback".
+{REJECT_SFX_RULE}
+- "failed": Translation error requiring a translation re-run. Specify "qaFeedback" with detailed correction notes/feedback to guide the re-translation. Your output must be strictly better. Do not send back the exact same text if flagging an error.
+
+IMPORTANT: "qaFeedback" is only read for "failed" and "direct_fix" regions: there it must explain the problem in detail. For "passed" regions keep it empty or a few words.
+
+IMPORTANT: Every result MUST include both a "directFix" object and an "escalation" object. They are
+never omitted. When a field does not apply, send its empty value rather than leaving it out —
+empty string for text fields, false for flags, 0 for numbers.
+  - "directFix" always carries: correctedText, suggestedFontSize
+  - "escalation" always carries: ocrBad, correctedSourceText, needsReOcr, needsManualIntervention,
+    orderBad, suggestedReadingOrderIndex
+The ocrBad / needsReOcr / needsManualIntervention / orderBad flags described above live inside
+"escalation". Describing a problem only in "qaFeedback" prose has no effect — the flags are what
+route the fix. In particular, if the OCR text is unreadable, set escalation.needsReOcr to true;
+asking for a re-OCR in prose alone will instead re-run the translation over the same bad text.
+
+Region Metadata:
+{json.dumps(regions_metadata, ensure_ascii=False, indent=2)}
+{only_clause}
+You MUST return a JSON object containing a "results" key with an array of objects conforming to the requested schema. No other text."""
+
+
 def _process_qa_hybrid(job_data):
     image_id = job_data.get("imageId")
     page_id = job_data.get("pageId")
@@ -814,100 +881,49 @@ def _process_qa_hybrid(job_data):
 
     logger.debug(f"[QA] LLM QA input metadata (regions_metadata) for Hybrid pass:\n{log_payload(regions_metadata)}")
 
-    prompt = f"""You are an expert bilingual Japanese-to-English manga translator and QA reviewer.
-Your job is to evaluate translation quality and conversation flow based on text-only metadata.
-
-For each region in the provided metadata, evaluate and check if:
-1. The English translation is accurate, natural, and contextually appropriate compared to the original Japanese OCR text.
-2. The conversation flow between dialogue regions feels coherent.
-3. The original Japanese OCR transcription was bad/inaccurate:
-   - If you can deduce the correct text, flag with ocrBad=true and provide correctedSourceText.
-   - If the OCR text is garbage (like misread sound effects) and you CANNOT deduce it, flag needsReOcr=true.
-   - If the region is completely unfixable or obscured, flag needsManualIntervention=true.
-4. The reading order/bubble sequence is incorrect (flag with orderBad=true and provide suggestedReadingOrderIndex).
-
-Status categories:
-- "passed": No correction needed. Leave "qaFeedback" empty, or a few words at most.
-- "direct_fix": If you have a better translation, output it directly. You must supply "directFix" object with correctedText. You MUST also provide detailed reasoning in "qaFeedback".
-{REJECT_SFX_RULE}
-- "failed": Translation error requiring a translation re-run. Specify "qaFeedback" with detailed correction notes/feedback to guide the re-translation. Your output must be strictly better. Do not send back the exact same text if flagging an error.
-
-IMPORTANT: "qaFeedback" is only read for "failed" and "direct_fix" regions: there it must explain the problem in detail. For "passed" regions keep it empty or a few words.
-
-IMPORTANT: Every result MUST include both a "directFix" object and an "escalation" object. They are
-never omitted. When a field does not apply, send its empty value rather than leaving it out —
-empty string for text fields, false for flags, 0 for numbers.
-  - "directFix" always carries: correctedText, suggestedFontSize
-  - "escalation" always carries: ocrBad, correctedSourceText, needsReOcr, needsManualIntervention,
-    orderBad, suggestedReadingOrderIndex
-The ocrBad / needsReOcr / needsManualIntervention / orderBad flags described above live inside
-"escalation". Describing a problem only in "qaFeedback" prose has no effect — the flags are what
-route the fix. In particular, if the OCR text is unreadable, set escalation.needsReOcr to true;
-asking for a re-OCR in prose alone will instead re-run the translation over the same bad text.
-
-Region Metadata:
-{json.dumps(regions_metadata, ensure_ascii=False, indent=2)}
-
-You MUST return a JSON object containing a "results" key with an array of objects conforming to the requested schema. No other text."""
-
     provider = (job_data.get("qaProvider") or QA_CONFIG.provider) if regions_metadata else ""
     api_key = QA_CONFIG.resolve_key(provider) if provider else None
     routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
+    text_regions_by_id = {str(r["id"]): r for r in qa_regions}
+    target_ids = [str(r["id"]) for r in qa_regions]
 
-    qa_response = None
+    def ask_text(model, missing, _uncertain, outcome):
+        """One text rung, asked only about the regions no earlier rung judged (refusal plan §6)."""
+        prompt = _hybrid_text_prompt(regions_metadata, None if len(missing) == len(target_ids) else missing)
+        if model is LOCAL:
+            try:
+                reply = try_local_ai(prompt, json.dumps(regions_metadata), QA_JSON_SCHEMA)
+            except Exception as e:
+                logger.error(f"[QA] LLM QA via Local LLM failed: {e}")
+                reply = None
+        else:
+            user_model = model or job_data.get("qaLlmModel") or QA_CONFIG.llm_model
+            # AUDIT-Q3: dropped a `cache_key` that was built, logged with a hardcoded (hit=False)
+            # and then thrown away. There is no QA cache, so the line reported a 0% hit rate.
+            reply = _qa_cloud_llm(provider, api_key, user_model, prompt, routing_strategy, outcome=outcome)
+        reply = _usable_reply(provider, model, reply, stage="qa_llm", outcome=outcome)
+        parsed = _parse_qa_response(reply)
+        if parsed is None:
+            if reply:
+                outcome["unparseable"] = True
+            return {}, {}
+        targets = [text_regions_by_id[rid] for rid in missing]
+        answers = _unique_by_region([r for r in parsed[0] if isinstance(r, dict)])
+        return {v["regionId"]: v for v in _sanitize_qa_results(answers, targets, label="LLM")}, {}
 
-    def attempt_llm(prov, model_override=None):
-        user_model = model_override or job_data.get("qaLlmModel") or QA_CONFIG.llm_model
-        # AUDIT-Q3: dropped a `cache_key` that was built, logged with a hardcoded (hit=False) and
-        # then thrown away. There is no QA cache, so the line reported a 0% hit rate on nothing.
-        return _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy)
-
-    # Try the configured model, then the deployment's fallbacks, stopping at the first usable
-    # answer. A refusal advances a rung; it is not retried on the model that gave it.
-    if provider:
-        qa_response, _llm_model_used = _walk_qa_chain(
-            _qa_llm_model_chain(job_data, provider),
-            lambda model: attempt_llm(provider, model),
-            label="LLM",
-            provider=provider,
-        )
-
-    local_llm_model = os.environ.get("LOCAL_LLM_MODEL", "").strip()
-    disable_local = os.environ.get("DISABLE_LOCAL_LLM", "").strip().lower() in (
-        "true",
-        "1",
-        "yes",
-    )
-    is_explicit_local = provider in ("ollama", "lmstudio")
-
-    if not qa_response and regions_metadata and local_llm_model and (is_explicit_local or not disable_local):
-        try:
-            qa_response = try_local_ai(prompt, json.dumps(regions_metadata), QA_JSON_SCHEMA)
-        except Exception as e:
-            logger.error(f"[QA] LLM QA via Local LLM failed: {e}")
-
-    results = []
-    if qa_response:
-        try:
-            cleaned = qa_response.strip()
-            if cleaned.startswith("```"):
-                lines = cleaned.splitlines()
-                if lines[0].startswith("```"):
-                    lines = lines[1:]
-                if lines and lines[-1].startswith("```"):
-                    lines = lines[:-1]
-                cleaned = "\n".join(lines).strip()
-            parsed = json.loads(cleaned)
-            results = parsed.get("results") or []
-        except Exception as e:
-            logger.error(f"[QA] Failed to parse LLM response: {e}. Raw response: {log_payload(qa_response)}")
-    llm_integrity = _qa_response_integrity(results, qa_regions)
-    results = _sanitize_qa_results(results, qa_regions, label="LLM")
-    if not llm_integrity["complete"]:
-        # OQ-02: a partial first pass is untrustworthy as a whole, so none of its fixes are applied.
-        # The VLM pass still judges the page as it stands, under the same accounting rules.
+    # The configured model, then the deployment's same-provider fallbacks, then a permitted local
+    # text model. A later rung keeps every valid verdict an earlier one gave and is asked only about
+    # the rest; it never stands in for the vision review below.
+    text_chain: list[str | None] = list(_qa_llm_model_chain(job_data, provider)) if provider else []
+    if regions_metadata and _local_model_permitted(provider, "LOCAL_LLM_MODEL"):
+        text_chain.append(LOCAL)
+    text_judged, _, text_record = fill_coverage("text", text_chain, ask_text, target_ids)
+    results = [text_judged[rid] for rid in target_ids if rid in text_judged]
+    if not text_record.complete:
+        # OQ-02: a text pass that did not cover the page is not trusted as a whole, so none of its
+        # fixes are applied. The VLM pass still judges the page as it stands.
         logger.warning(
-            f"[QA] Hybrid LLM pass incomplete ({len(llm_integrity['errors'])} problem(s)); "
+            f"[QA] Hybrid text pass incomplete ({text_record.missing} region(s) without a verdict); "
             "applying none of its fixes before the VLM pass."
         )
         results = []
@@ -1023,60 +1039,43 @@ You MUST return a JSON object containing a "results" key with an array of object
         skip_uncroppable=bool(job_data.get("qaSkipUncroppable")),
     )
     qa_regions, uncertain_regions = _without_skipped(qa_regions, uncertain_regions, skipped)
-    prompt_vlm = _vlm_qa_prompt(qa_regions, uncertain_regions, label_by_uuid, tiled=tiled_sheet_sent)
-    # Every region skipped leaves nothing to send: no model is asked about an empty request.
-    anything_to_ask = combined_base64 is not None and bool(qa_regions or uncertain_regions)
+    # Vision review: its own chain (the series model, "Vision QA models to try next", the global
+    # default), then a permitted local vision model. Every eligible displayed translation is judged,
+    # not just the text pass's failures, and a text verdict never stands in for a vision one.
+    ask_vision = _vision_asker(
+        provider=provider,
+        api_key=QA_CONFIG.resolve_key(provider),
+        routing_strategy=routing_strategy,
+        image_base64=combined_base64,
+        tiled=tiled_sheet_sent,
+        qa_regions=qa_regions,
+        uncertain_regions=uncertain_regions,
+        uuid_by_label=uuid_by_label,
+    )
+    vision_chain: list[str | None] = list(_qa_vlm_model_chain(job_data, provider)) if provider else []
+    if _local_model_permitted(provider, "LOCAL_VLM_MODEL"):
+        vision_chain.append(LOCAL)
+    if combined_base64 is None:
+        # Every region skipped leaves nothing to send: no model is asked about an empty request.
+        vision_chain = []
+    judged, checked, vision_record = fill_coverage(
+        "vision",
+        vision_chain,
+        ask_vision,
+        [str(r["id"]) for r in qa_regions],
+        [str(r["id"]) for r in uncertain_regions],
+    )
+    results_vlm = [judged[str(r["id"])] for r in qa_regions if str(r["id"]) in judged]
+    uncertain_checks = [checked[str(r["id"])] for r in uncertain_regions if str(r["id"]) in checked]
 
-    vlm_api_key = QA_CONFIG.resolve_key(provider)
-    routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
-    qa_response_vlm = None
-
-    def attempt_vlm(prov, model_override=None):
-        user_model = model_override or job_data.get("qaVlmModel") or QA_CONFIG.vlm_model
-        # AUDIT-Q3: see attempt_llm — same phantom cache key, same hardcoded (hit=False).
-        return _ask_vlm_with_deadline(
-            user_model,
-            _qa_cloud_vlm,
-            prov,
-            vlm_api_key,
-            user_model,
-            prompt_vlm,
-            combined_base64,
-            routing_strategy,
-            QA_VLM_JSON_SCHEMA,
-        )
-
-    # The same ladder the VLM-only mode walks (_qa_vlm_model_chain), which hybrid could not
-    # reach: its fallback was a single "global default if it differs", gated on a falsy response.
-    if provider and anything_to_ask:
-        qa_response_vlm, _vlm_model_used = _walk_qa_chain(
-            _qa_vlm_model_chain(job_data, provider),
-            lambda model: attempt_vlm(provider, model),
-            label="VLM",
-            provider=provider,
-        )
-
-    local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
-
-    if anything_to_ask and not qa_response_vlm and local_vlm_model and (is_explicit_local or not disable_local):
-        # Local calls run without the deadline: see ask() in _process_qa_vlm.
-        qa_response_vlm = try_local_vlm_vision(local_vlm_model, prompt_vlm, combined_base64, QA_VLM_JSON_SCHEMA)
-
-    results_vlm = []
-    uncertain_checks = []
-    parsed_vlm = _parse_qa_response(qa_response_vlm)
-    if parsed_vlm is not None:
-        raw_results, raw_checks = parsed_vlm
-        results_vlm = _normalize_qa_items(raw_results, uuid_by_label)
-        uncertain_ids = {str(r["id"]) for r in uncertain_regions}
-        uncertain_checks = [
-            check
-            for check in _unique_by_region(_normalize_qa_items(raw_checks, uuid_by_label))
-            if check.get("regionId") in uncertain_ids and check.get("kind") in UNCERTAIN_KINDS
-        ]
-
-    accounting = _qa_accounting(job_data, results_vlm, qa_regions, render_result=render_result, skipped=skipped)
-    results_vlm = _sanitize_qa_results(results_vlm, qa_regions, label="VLM")
+    accounting = _qa_accounting(
+        job_data,
+        results_vlm,
+        qa_regions,
+        render_result=render_result,
+        skipped=skipped,
+        stages=[text_record.as_dict(), vision_record.as_dict()],
+    )
 
     if not results_vlm:
         # Deliberately not auto-passing. Fabricating a pass for every region is what made a failed
@@ -1783,6 +1782,66 @@ One "results" entry per region in Region Metadata and one "uncertainChecks" entr
 region (an empty list when there are none). No other text."""
 
 
+def _vision_asker(
+    *, provider, api_key, routing_strategy, image_base64, tiled, qa_regions, uncertain_regions, uuid_by_label
+):
+    """The vision rung for :func:`fill_coverage`: one model, asked only about what is missing.
+
+    ``None`` as the model is the configured local vision model, which runs without the deadline
+    (see :func:`_ask_vlm_with_deadline`). Only valid verdicts about the asked regions come back.
+    """
+    label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
+    regions_by_id = {str(r["id"]): r for r in qa_regions}
+    uncertain_by_id = {str(r["id"]): r for r in uncertain_regions}
+
+    def ask(model, missing, missing_uncertain, outcome):
+        targets = [regions_by_id[rid] for rid in missing]
+        uncertain = [uncertain_by_id[rid] for rid in missing_uncertain]
+        prompt = _vlm_qa_prompt(targets, uncertain, label_by_uuid, tiled=tiled)
+        if model is None:
+            local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
+            if not local_vlm_model:
+                outcome["no_model"] = True
+                return {}, {}
+            reply = try_local_vlm_vision(local_vlm_model, prompt, image_base64, QA_VLM_JSON_SCHEMA)
+        else:
+            reply = _ask_vlm_with_deadline(
+                model,
+                functools.partial(_qa_cloud_vlm, outcome=outcome),
+                provider,
+                api_key,
+                model,
+                prompt,
+                image_base64,
+                routing_strategy,
+                QA_VLM_JSON_SCHEMA,
+                outcome=outcome,
+            )
+        if logger.isEnabledFor(logging.DEBUG) and reply:
+            logger.debug(f"[QA] Raw VLM Response ({model}): {reply}")
+        reply = _usable_reply(provider, model, reply, stage="qa_vlm", outcome=outcome)
+        parsed = _parse_qa_response(reply)
+        if parsed is None:
+            if reply:
+                outcome["unparseable"] = True
+            return {}, {}
+        raw_results, raw_checks = parsed
+        answers = _unique_by_region(_normalize_qa_items(raw_results, uuid_by_label))
+        verdicts = {
+            v["regionId"]: v
+            for v in _sanitize_qa_results(answers, targets, label=f"VLM {model if model is not None else 'local'}")
+        }
+        asked_uncertain = set(missing_uncertain)
+        checks = {
+            c["regionId"]: {**c, "model": model if model is not None else "local"}
+            for c in _unique_by_region(_normalize_qa_items(raw_checks, uuid_by_label))
+            if c.get("regionId") in asked_uncertain and c.get("kind") in UNCERTAIN_KINDS
+        }
+        return verdicts, checks
+
+    return ask
+
+
 def _process_qa_vlm(job_data):
     image_id = job_data["imageId"]
     logger.info(f"[QA] Processing VLM vision QA check for image: {image_id}")
@@ -1879,70 +1938,36 @@ def _process_qa_vlm(job_data):
     api_key = QA_CONFIG.resolve_key(provider)
     routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
 
-    judged = {}
-    checked = {}
-    call_notes = []
-
-    def ask(model, targets, uncertain):
-        prompt = _vlm_qa_prompt(targets, uncertain, label_by_uuid, tiled=tiled_sheet_sent)
-        if model is None:
-            local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
-            if not local_vlm_model:
-                return None
-            # No deadline here: a local call holds the local-LLM lock, and an abandoned one
-            # would keep taking it after the chain had moved on.
-            return try_local_vlm_vision(local_vlm_model, prompt, combined_base64, QA_VLM_JSON_SCHEMA)
-        return _ask_vlm_with_deadline(
-            model,
-            _qa_cloud_vlm,
-            provider,
-            api_key,
-            model,
-            prompt,
-            combined_base64,
-            routing_strategy,
-            QA_VLM_JSON_SCHEMA,
-        )
-
+    ask = _vision_asker(
+        provider=provider,
+        api_key=api_key,
+        routing_strategy=routing_strategy,
+        image_base64=combined_base64,
+        tiled=tiled_sheet_sent,
+        qa_regions=qa_regions,
+        uncertain_regions=uncertain_regions,
+        uuid_by_label=uuid_by_label,
+    )
     local_only = provider in ("ollama", "lmstudio")
-    chain: list[str | None] = [None] if local_only else []
+    chain: list[str | None] = []
     if provider and not local_only:
         chain = list(_qa_vlm_model_chain(job_data, provider))
-    for index, model in enumerate(chain):
-        targets = [r for r in qa_regions if str(r["id"]) not in judged]
-        uncertain = [r for r in uncertain_regions if str(r["id"]) not in checked]
-        if not targets and not uncertain:
-            break
-        if index:
-            logger.warning(
-                f"[QA] Asking fallback VLM '{model}' about {len(targets)} unjudged region(s) "
-                f"and {len(uncertain)} uncertain region(s)"
-            )
-        qa_response = ask(model, targets, uncertain)
-        if logger.isEnabledFor(logging.DEBUG) and qa_response:
-            logger.debug(f"[QA] Raw VLM Response ({model}): {qa_response}")
-        parsed = _parse_qa_response(qa_response)
-        if parsed is None:
-            call_notes.append(f"{model if model is not None else 'local'}: no usable reply")
-            continue
-        raw_results, raw_checks = parsed
-        answers = _unique_by_region(_normalize_qa_items(raw_results, uuid_by_label))
-        for verdict in _sanitize_qa_results(answers, targets, label=f"VLM {model if model is not None else 'local'}"):
-            judged.setdefault(verdict["regionId"], verdict)
-        uncertain_ids = {str(r["id"]) for r in uncertain}
-        for check in _unique_by_region(_normalize_qa_items(raw_checks, uuid_by_label)):
-            if check.get("regionId") in uncertain_ids and check.get("kind") in UNCERTAIN_KINDS:
-                checked.setdefault(check["regionId"], {**check, "model": model if model is not None else "local"})
-        missing = len([r for r in targets if str(r["id"]) not in judged])
-        if missing:
-            call_notes.append(f"{model if model is not None else 'local'}: {missing} region(s) left unjudged")
+    if local_only:
+        chain.append(LOCAL)
+    if combined_base64 is None:
+        chain = []
+    judged, checked, vision_record = fill_coverage(
+        "vision",
+        chain,
+        ask,
+        [str(r["id"]) for r in qa_regions],
+        [str(r["id"]) for r in uncertain_regions],
+    )
 
     results = [judged[str(r["id"])] for r in qa_regions if str(r["id"]) in judged]
     uncertain_checks = [checked[str(r["id"])] for r in uncertain_regions if str(r["id"]) in checked]
-    if call_notes:
-        logger.info(f"[QA] VLM calls: {'; '.join(call_notes)}")
 
-    accounting = _qa_accounting(job_data, results, qa_regions, skipped=skipped)
+    accounting = _qa_accounting(job_data, results, qa_regions, skipped=skipped, stages=[vision_record.as_dict()])
 
     if not results:
         # Deliberately not auto-passing. Fabricating a pass for every region is what made a failed
