@@ -1,0 +1,39 @@
+name: Model assets
+
+# Builds the three local models the worker pins from their public sources with
+# scripts/build_model_assets.sh and checks them against the SHA-256 pins in src/worker/config.py,
+# so a change to the build or to a pin is caught here before manga-tl's browser release gate
+# (which runs the same script) depends on it.
+#
+# Build and verify only: nothing is uploaded or published. The models' licenses must be reviewed
+# before any public release; until then they stay inside the CI runner.
+#
+# AOT and CTD must match their pins. The YOLO export is not byte-identical across
+# ultralytics/torch versions, so its drift is reported as a warning (see the script).
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/model-assets.yml"
+      - "scripts/build_model_assets.sh"
+      - "src/worker/utils/export_yolo.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and check against the pins
+        run: scripts/build_model_assets.sh --install --allow-yolo-drift "$RUNNER_TEMP/models"
