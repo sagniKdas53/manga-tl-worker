@@ -22,6 +22,7 @@ from worker.services.llm_client import (  # noqa: F401
     is_provider_auth_parked,
     wait_for_cooldown,
 )
+from worker.services.reasoning import TRANSLATION_TOKENS_PER_REGION, answer_budget
 from worker.services.refusal import (  # noqa: F401  (REFUSAL_PATTERN re-exported)
     OK,
     REFUSAL_PATTERN,
@@ -1203,16 +1204,18 @@ def translate_batch_llm(
     if not api_key:
         logger.error(f"{req_prefix}No API key for provider '{provider}'")
         return None
-    res = try_cloud_ai(
-        provider,
-        api_key,
-        user_model,
-        prompt,
-        response_schema,
-        request_id=request_id,
-        routing_strategy=routing_strategy,
-        outcome=last_outcome,
-    )
+    # Room for one visible answer per region when a reasoning effort is set (refusal plan §6).
+    with answer_budget(TRANSLATION_TOKENS_PER_REGION * max(1, len(regions))):
+        res = try_cloud_ai(
+            provider,
+            api_key,
+            user_model,
+            prompt,
+            response_schema,
+            request_id=request_id,
+            routing_strategy=routing_strategy,
+            outcome=last_outcome,
+        )
     if res:
         last_outcome["answeredBy"] = (provider, user_model)
     return res
@@ -1250,7 +1253,10 @@ def translate_bare(
     client = LLMClient(
         provider=provider, api_key=api_key, model=model, request_id=request_id or "", routing_strategy=routing_strategy
     )
-    call = client.call([{"role": "user", "content": user_prompt}], system_prompt=system_prompt, response_schema=schema)
+    with answer_budget(TRANSLATION_TOKENS_PER_REGION):
+        call = client.call(
+            [{"role": "user", "content": user_prompt}], system_prompt=system_prompt, response_schema=schema
+        )
     res = _content_of(call, outcome, stage="bare")
     if res:
         outcome["answeredBy"] = (provider, model)
