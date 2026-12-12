@@ -4,6 +4,7 @@ try_cloud_ai, try_cloud_ai_vision, and try_cloud_ai_vision_batch.
 Includes native prompt caching support for OpenRouter and Anthropic.
 """
 
+import copy
 import json
 import threading
 import time
@@ -20,9 +21,20 @@ from worker.config import (
     OPENROUTER_QUANTIZATIONS,
     OPENROUTER_REQUIRE_PARAMETERS,
     get_llm_session,
+    log_payload,
     logger,
 )
 from worker.provider_config import get_config_loader, get_provider_registry
+from worker.services.call_outcome import (
+    OPERATIONAL,
+    PROVIDER_BLOCKED,
+    CallOutcome,
+    classify_response,
+    policy_code,
+)
+from worker.services.late_usage import new_call_id
+from worker.services.reasoning import current_answer_tokens, current_effort, plan_reasoning
+from worker.services.refusal import classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
 
 # Anthropic already sent max_tokens; everyone else was sending none at all, so the ceiling was
@@ -42,33 +54,51 @@ REASONING_MAX_TOKENS = 4096
 
 
 class TransientAPIError(Exception):
-    """Raised on retryable HTTP errors (429, 5xx, timeouts)."""
+    """Raised on retryable HTTP errors (429, 5xx, timeouts).
 
-    def __init__(self, message: str, status_code: int | None = None):
+    ``cause`` is the stable code a :class:`CallOutcome` reports when the retries run out.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None, cause: str = "transient"):
         super().__init__(message)
         self.status_code = status_code
+        self.cause = cause
 
 
 class PermanentAPIError(Exception):
     """Raised on non-retryable HTTP errors (400, 401, 403, etc.)."""
 
-    pass
+    def __init__(self, message: str, status_code: int | None = None, cause: str = "client_error"):
+        super().__init__(message)
+        self.status_code = status_code
+        self.cause = cause
 
 
 class ContentRefusedError(PermanentAPIError):
-    """The upstream's content filter refused the input; the same request will be refused again."""
+    """An explicit upstream policy block. The same request will be blocked again.
+
+    Raised only on a verified policy code (see :func:`call_outcome.policy_code`), before the
+    schema step-down and before the 401/403 auth branch: a marked 403 is a verdict on this
+    request, not on the credential, so it must not park the provider for every other job.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None, code: str = ""):
+        super().__init__(message, status_code=status_code, cause=code or "policy_block")
+        self.code = code
 
 
-# Markers of an upstream moderation refusal inside an HTTP 400 body. Alibaba (the only OpenRouter
-# host for qwen3.7-flash) answers `data_inspection_failed` for images and prompt text it flags,
-# non-deterministically across identical requests. It is a 400, so it used to be mistaken for an
-# unsupported json_schema and retried once in json_object mode -- refused again, one call wasted.
-_CONTENT_REFUSAL_MARKERS = ("data_inspection_failed", "inappropriate content", "content_policy", "content policy")
+ProviderBlockedError = ContentRefusedError
 
 
 def is_content_refusal(body: str) -> bool:
-    lowered = body.lower()
-    return any(marker in lowered for marker in _CONTENT_REFUSAL_MARKERS)
+    """True when an error body carries a verified policy code. Kept under its old name.
+
+    Alibaba (the only OpenRouter host for qwen3.7-flash) answers 400 ``data_inspection_failed``,
+    non-deterministically across identical requests; it used to be mistaken for an unsupported
+    json_schema and retried in json_object mode. This used to match words in the message as well
+    ("inappropriate content", "content policy"); a word in prose is not evidence of a block.
+    """
+    return bool(policy_code(body))
 
 
 @dataclass
@@ -104,6 +134,17 @@ class LLMResponse:
     # object so json.loads() still succeeds, and the result looks valid while having silently lost
     # its trailing fields.
     finish_reason: str = ""
+    # The provider said outright that it refused. Every signal for this was being discarded:
+    # Anthropic's `stop_reason: "refusal"` was collapsed to "stop" along with everything that
+    # was not `max_tokens`, OpenAI's `finish_reason: "content_filter"` was read and never
+    # checked, and `message.refusal` was never read at all. A refusal then looked exactly like a
+    # clean completion, which is why it was retried on the model that gave it.
+    refused: bool = False
+    refusal_reason: str = ""
+    refusal_category: str = ""
+    # The model's own words when it declined through a structured field (OpenAI's
+    # ``message.refusal``). For the authorized review surfaces only; never logged.
+    refusal_text: str = ""
 
     @property
     def truncated(self) -> bool:
@@ -133,11 +174,95 @@ PROVIDER_AUTH_FAILURES: dict[str, float] = {}
 # the worker's lifetime: a model's support for json_schema doesn't change between calls.
 DEGRADED_FORMATS: set[tuple[str, str]] = set()
 
+# (provider, model) pairs that rejected a schema as sent but accepted its strict form (see
+# strict_json_schema), so later calls send the strict form straight away. Added only once a strict
+# request succeeds, for the same reason as DEGRADED_FORMATS.
+STRICT_FORMATS: set[tuple[str, str]] = set()
+
+
+def strict_json_schema(schema: dict) -> dict:
+    """The same schema in the form strict structured-output hosts insist on.
+
+    Some hosts (Meta's and Google's among those behind OpenRouter, 2026-12) reject any schema in
+    which an object allows unlisted keys, or in which a property is not listed as required. Both
+    are legal JSON Schema, and our schemas used both, so those hosts answered 400 and we fell back
+    to plain JSON mode, where the model chose its own key names and nothing could be read.
+
+    The strict form closes every object and lists every property as required. A property that was
+    optional becomes nullable instead, so the model can still say "nothing here" -- readers must
+    accept null wherever a key used to be optional. Returns a copy; a schema already in this form
+    comes back equal.
+    """
+
+    def nullable(prop: dict) -> dict:
+        kind = prop.get("type")
+        if isinstance(kind, str):
+            prop = {**prop, "type": [kind, "null"]}
+        elif isinstance(kind, list):
+            if "null" not in kind:
+                prop = {**prop, "type": [*kind, "null"]}
+        else:
+            return {"anyOf": [prop, {"type": "null"}]}
+        if isinstance(prop.get("enum"), list) and None not in prop["enum"]:
+            prop["enum"] = [*prop["enum"], None]
+        return prop
+
+    def walk(node):
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        node = {key: walk(value) for key, value in node.items()}
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            required = set(node.get("required") or [])
+            node["properties"] = {
+                name: (prop if name in required else nullable(prop)) for name, prop in properties.items()
+            }
+            node["required"] = list(properties)
+            node["additionalProperties"] = False
+        return node
+
+    strict = walk(copy.deepcopy(schema))
+    assert isinstance(strict, dict)
+    return strict
+
+
+def response_format_for(provider: str, model: str) -> str:
+    """Which form of structured output this worker now sends the model: "loose", "strict" or
+    "json_object". Recorded with each translation run so an A/B compares like with like."""
+    if (provider, model) in DEGRADED_FORMATS:
+        return "json_object"
+    if (provider, model) in STRICT_FORMATS:
+        return "strict"
+    return "loose"
+
+
 COOLDOWN_BASE_SECONDS = 10.0
 COOLDOWN_MAX_SECONDS = 120.0
 # Long enough to cover the whole retry ladder above a single job, short enough that fixing the key
 # recovers without a worker restart.
 AUTH_FAILURE_COOLDOWN_SECONDS = 300.0
+
+
+def provider_park_remaining(provider: str | None) -> float:
+    """Seconds until a parked provider's key may be tried again; 0 when it is not parked."""
+    if not provider:
+        return 0.0
+    return max(0.0, PROVIDER_AUTH_FAILURES.get(provider.lower().strip(), 0.0) - time.time())
+
+
+class ProviderParked(Exception):
+    """Nothing in this job could run: every route it may use is on a parked provider.
+
+    Raised instead of a failure so the job is deferred until the park lapses without spending an
+    attempt (refusal plan §5). ``retry_after`` is in seconds.
+    """
+
+    def __init__(self, provider: str, retry_after: float):
+        super().__init__(f"Provider {provider} is parked after a rejected key; retrying in {retry_after:.0f}s")
+        self.provider = provider
+        self.retry_after = retry_after
 
 
 def is_provider_auth_parked(provider: str | None) -> bool:
@@ -233,9 +358,15 @@ class LLMClient:
             self.headers.update(extra)
 
         self._degraded_format = (self.provider, self.model) in DEGRADED_FORMATS
+        self._strict_format = (self.provider, self.model) in STRICT_FORMATS
         # What a 404 from OpenRouter's routing has turned off for this client's calls: "hosts" (the
         # quantization and ignore filters), "reasoning", "require_parameters". See _relax_routing.
         self._relaxed_routing: set[str] = set()
+        # The reasoning field this client sends to OpenRouter (refusal plan §6). The job's effort
+        # for its stage, gated on the model's catalogued capability; unset keeps the old budget.
+        self._reasoning_plan = None
+        # The typed result of the most recent call(); see CallOutcome.
+        self.last_outcome: CallOutcome | None = None
 
     def complete(
         self,
@@ -243,10 +374,50 @@ class LLMClient:
         system_prompt: str | None = None,
         response_schema: dict | None = None,
     ) -> LLMResponse | None:
-        """Send a completion request with retries."""
+        """Send a completion request with retries. The parsed response, or None when none came back.
+
+        Kept for callers that read the raw response. The typed result of the same call is on
+        ``self.last_outcome``; new code should call :meth:`call` and branch on its kind.
+        """
+        return self.call(messages, system_prompt=system_prompt, response_schema=response_schema).response
+
+    def _operational(self, cause: str, *, dispatched: bool, status_code: int | None = None) -> CallOutcome:
+        outcome = CallOutcome(
+            OPERATIONAL,
+            cause=cause,
+            provider=self.provider,
+            model=self.model,
+            dispatched=dispatched,
+            status_code=status_code,
+        )
+        if cause == "rate_limited":
+            outcome.retry_after = max(0.0, PROVIDER_COOLDOWNS.get(self.provider, 0.0) - time.time()) or None
+        return outcome
+
+    def call(
+        self,
+        messages: list[dict],
+        system_prompt: str | None = None,
+        response_schema: dict | None = None,
+    ) -> CallOutcome:
+        """Send a completion request and say what it came to. Never raises for a provider failure.
+
+        Classification happens here, once, for every adapter (text, vision, structured, batch,
+        redo): an explicit provider block, a decline, an unusable reply (truncated, context
+        exhausted, error finish, empty, degenerate) and operational failures all come back as
+        distinct kinds before any caller parses or heals the content. A rung skipped because its
+        provider is parked or cooling down reports ``dispatched=False``.
+        """
+        outcome = self._call(messages, system_prompt, response_schema)
+        self.last_outcome = outcome
+        if outcome.kind != "produced":
+            logger.warning(f"{self.req_prefix}LLM call {outcome.describe()}")
+        return outcome
+
+    def _call(self, messages, system_prompt, response_schema) -> CallOutcome:
         if not self.url or not self.api_key:
             logger.warning(f"{self.req_prefix}Missing URL or API key for provider '{self.provider}'")
-            return None
+            return self._operational("missing_config", dispatched=False)
 
         auth_failed_until = PROVIDER_AUTH_FAILURES.get(self.provider, 0.0)
         if time.time() < auth_failed_until:
@@ -254,13 +425,13 @@ class LLMClient:
                 f"{self.req_prefix}Skipping provider '{self.provider}' — its API key was rejected; "
                 f"not retrying for another {auth_failed_until - time.time():.0f}s."
             )
-            return None
+            return self._operational("auth_parked", dispatched=False)
 
         wait_for_cooldown(self.provider)
         cooldown_until = PROVIDER_COOLDOWNS.get(self.provider, 0.0)
         if time.time() < cooldown_until:
             logger.warning(f"{self.req_prefix}Skipping provider '{self.provider}' — still in cooldown")
-            return None
+            return self._operational("cooldown", dispatched=False)
 
         enforce_rate_limit(self.provider, self.rate_limits)
 
@@ -268,10 +439,30 @@ class LLMClient:
         self._inject_routing_and_caching(payload)
 
         try:
-            return self._execute_with_retry(payload)
+            response = self._execute_with_retry(payload)
+        except ContentRefusedError as e:
+            # A verdict on this request. No retry, no schema step-down, no auth park.
+            return CallOutcome(
+                PROVIDER_BLOCKED,
+                cause=e.code or "policy_block",
+                provider=self.provider,
+                model=self.model,
+                dispatched=True,
+                status_code=e.status_code,
+            )
         except (TransientAPIError, PermanentAPIError) as e:
-            logger.error(f"{self.req_prefix}LLM call failed for provider '{self.provider}': {e}")
-            return None
+            # The message can carry the provider's raw body, which may echo the request: codes
+            # only at warning level, the body at debug.
+            logger.error(
+                f"{self.req_prefix}LLM call failed for provider '{self.provider}': "
+                f"{type(e).__name__} cause={e.cause} status={e.status_code}"
+            )
+            logger.debug(f"{self.req_prefix}LLM failure detail: {e}")
+            return self._operational(e.cause, dispatched=True, status_code=e.status_code)
+
+        return classify_response(
+            response, provider=self.provider, model=self.model, expected_json=bool(response_schema)
+        )
 
     def _build_payload(
         self,
@@ -333,7 +524,7 @@ class LLMClient:
                         "type": "json_schema",
                         "json_schema": {
                             "name": "structured_output",
-                            "schema": response_schema,
+                            "schema": strict_json_schema(response_schema) if self._strict_format else response_schema,
                             "strict": True,
                         },
                     }
@@ -341,9 +532,30 @@ class LLMClient:
                         payload["plugins"] = [{"id": "response-healing"}]
 
             if self.provider == "openrouter":
-                payload["reasoning"] = {"max_tokens": REASONING_MAX_TOKENS}
+                plan = self._plan_reasoning()
+                payload["max_tokens"] = plan.max_tokens
+                if plan.reasoning is not None:
+                    payload["reasoning"] = dict(plan.reasoning)
 
         return payload
+
+    def _plan_reasoning(self):
+        if self._reasoning_plan is None:
+            effort = current_effort()
+            capability = get_config_loader().reasoning_capability(self.provider, self.model) if effort else None
+            self._reasoning_plan = plan_reasoning(
+                capability,
+                effort,
+                answer_tokens=current_answer_tokens(),
+                floor=DEFAULT_MAX_OUTPUT_TOKENS,
+                legacy_budget=REASONING_MAX_TOKENS,
+            )
+            if self._reasoning_plan.note:
+                logger.info(
+                    f"{self.req_prefix}Reasoning for {self.model}: effort={effort} -> "
+                    f"{self._reasoning_plan.reasoning} ({self._reasoning_plan.note})"
+                )
+        return self._reasoning_plan
 
     def _inject_routing_and_caching(self, payload: dict):
         """Inject routing parameters, OpenRouter prompt caching, and session tracking."""
@@ -403,6 +615,31 @@ class LLMClient:
         if session_id:
             payload["session_id"] = session_id
 
+    def _step_down_format(self, payload: dict, detail: str) -> bool:
+        """Answer a 400 to a json_schema request with the next form to try. False when none is left.
+
+        First the strict form of the same schema, which strict hosts accept; only then plain JSON
+        mode, which keeps the call alive but lets the model choose its own key names. A schema
+        already in strict form goes straight to plain JSON.
+        """
+        response_format = payload.get("response_format")
+        if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
+            return False
+        if not self._strict_format:
+            self._strict_format = True
+            sent = response_format["json_schema"]["schema"]
+            strict = strict_json_schema(sent)
+            if strict != sent:
+                logger.warning(f"{self.req_prefix}400 with json_schema — retrying with its strict form: {detail[:300]}")
+                response_format["json_schema"]["schema"] = strict
+                return True
+        if self._degraded_format:
+            return False
+        logger.warning(f"{self.req_prefix}400 with json_schema — degrading to json_object: {detail[:300]}")
+        payload["response_format"] = {"type": "json_object"}
+        self._remember_degraded_format()
+        return True
+
     def _remember_degraded_format(self) -> None:
         # Only this client steps down for now. The pair joins DEGRADED_FORMATS once a degraded
         # request actually succeeds, so a 400 that had another cause does not pin the model to
@@ -418,39 +655,55 @@ class LLMClient:
     def _execute_with_retry(self, payload: dict) -> LLMResponse:
         """Execute HTTP request with Tenacity backoff."""
         start = time.perf_counter()
-        try:
-            response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
-        except requests.exceptions.Timeout as e:
-            raise TransientAPIError(f"Timeout: {e}") from e
-        except requests.exceptions.ConnectionError as e:
-            raise TransientAPIError(f"Connection error: {e}") from e
+        while True:
+            # Refusal plan §6: an immutable ID per outbound request, assigned before it is sent and
+            # carried by its usage record, on time or late (services/late_usage.py).
+            call_id = new_call_id()
+            try:
+                response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
+            except requests.exceptions.Timeout as e:
+                raise TransientAPIError(f"Timeout: {e}", cause="deadline") from e
+            except requests.exceptions.ConnectionError as e:
+                raise TransientAPIError(f"Connection error: {e}", cause="connection") from e
 
-        if response.status_code == 429:
-            cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
-            raise TransientAPIError(f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429)
-
-        if response.status_code == 400 and is_content_refusal(response.text):
-            raise ContentRefusedError(f"Content refused by upstream filter (400) — {response.text[:300]}")
-
-        if response.status_code == 400 and not self._degraded_format:
-            if payload.get("response_format", {}).get("type") == "json_schema":
-                logger.warning(
-                    f"{self.req_prefix}400 with json_schema — degrading to json_object: {response.text[:300]}"
+            if response.status_code == 429:
+                cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
+                raise TransientAPIError(
+                    f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429, cause="rate_limited"
                 )
-                payload["response_format"] = {"type": "json_object"}
-                self._remember_degraded_format()
-                raise TransientAPIError("Degrading json_schema to json_object", status_code=400)
-            if "output_config" in payload:
-                # Structured outputs are not available on every Anthropic model, and there is no
-                # json_object tier to step down to. Drop the constraint and let the caller's JSON
-                # system prompt carry it — which is exactly the behaviour before it was added.
-                logger.warning(f"{self.req_prefix}400 with output_config — dropping structured output")
-                payload.pop("output_config")
-                self._remember_degraded_format()
-                raise TransientAPIError("Dropping unsupported output_config", status_code=400)
+
+            # An explicit policy block, on any 4xx: before the schema step-down (it would only send
+            # the same blocked content again) and before the auth branch (a marked 403 is about
+            # this request, not the key, and must not park the provider for every other job).
+            if 400 <= response.status_code < 500:
+                code = policy_code(response.text)
+                if code:
+                    raise ContentRefusedError(
+                        f"Blocked by upstream policy ({response.status_code}, {code})",
+                        status_code=response.status_code,
+                        code=code,
+                    )
+
+            # Settling the output format is not a transient failure, so it does not spend one of the
+            # three attempts or wait out a backoff: the next form is sent at once. Each step can
+            # happen once per client, so this loop ends.
+            if response.status_code == 400 and self._step_down_format(payload, response.text):
+                continue
+            break
+
+        if response.status_code == 400 and not self._degraded_format and "output_config" in payload:
+            # Structured outputs are not available on every Anthropic model, and there is no
+            # json_object tier to step down to. Drop the constraint and let the caller's JSON
+            # system prompt carry it — which is exactly the behaviour before it was added.
+            logger.warning(f"{self.req_prefix}400 with output_config — dropping structured output")
+            payload.pop("output_config")
+            self._remember_degraded_format()
+            raise TransientAPIError("Dropping unsupported output_config", status_code=400, cause="format_rejected")
 
         if response.status_code >= 500:
-            raise TransientAPIError(f"Server error: {response.status_code}", status_code=response.status_code)
+            raise TransientAPIError(
+                f"Server error: {response.status_code}", status_code=response.status_code, cause="upstream_error"
+            )
 
         if response.status_code == 404:
             self._relax_routing(payload, response.text)
@@ -463,17 +716,31 @@ class LLMClient:
             # makes call() short-circuit the rest of those attempts and says why, once, loudly.
             with _STATE_LOCK:
                 PROVIDER_AUTH_FAILURES[self.provider] = time.time() + AUTH_FAILURE_COOLDOWN_SECONDS
+            logger.error(
+                f"{self.req_prefix}Authentication failed for provider '{self.provider}' ({response.status_code}) — "
+                f"check its API key. Skipping this provider for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s."
+            )
             raise PermanentAPIError(
                 f"Authentication failed for provider '{self.provider}' ({response.status_code}) — check its API "
-                f"key. Skipping this provider for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s. {response.text}"
+                f"key. Skipping this provider for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s. {response.text}",
+                status_code=response.status_code,
+                cause="auth_rejected",
             )
 
+        if response.status_code == 404:
+            raise PermanentAPIError(
+                f"No compatible endpoint (404) — {response.text}", status_code=404, cause="no_compatible_endpoint"
+            )
         if response.status_code >= 400:
-            raise PermanentAPIError(f"Client error: {response.status_code} — {response.text}")
+            raise PermanentAPIError(
+                f"Client error: {response.status_code} — {response.text}", status_code=response.status_code
+            )
 
         if self._degraded_format:
             DEGRADED_FORMATS.add((self.provider, self.model))
-        return self._parse_response(response.json(), time.perf_counter() - start)
+        elif self._strict_format and isinstance(payload.get("response_format"), dict):
+            STRICT_FORMATS.add((self.provider, self.model))
+        return self._parse_response(response.json(), time.perf_counter() - start, call_id=call_id)
 
     def _relax_routing(self, payload: dict, detail: str) -> None:
         """Answer an OpenRouter routing 404 by turning off the filter that left no host, then retrying.
@@ -511,8 +778,9 @@ class LLMClient:
             relax, change = "require_parameters", "require_parameters, so a host may ignore the schema"
             routing.pop("require_parameters")
             # Without require_parameters a host may take reasoning or not, so the cap goes back on.
-            if "reasoning" in self._relaxed_routing:
-                payload["reasoning"] = {"max_tokens": REASONING_MAX_TOKENS}
+            restored = self._plan_reasoning().reasoning
+            if "reasoning" in self._relaxed_routing and restored is not None:
+                payload["reasoning"] = dict(restored)
         else:
             return
         self._relaxed_routing.add(relax)
@@ -520,7 +788,7 @@ class LLMClient:
             f"{self.req_prefix}No OpenRouter host of {self.model} passes {step or 'the routing filters'}; "
             f"retrying without {change}: {detail[:200]}"
         )
-        raise TransientAPIError(f"Retrying without OpenRouter {relax}", status_code=404)
+        raise TransientAPIError(f"Retrying without OpenRouter {relax}", status_code=404, cause="routing_relaxed")
 
     def _register_rate_limit(self, retry_after: str | None) -> float:
         """Record a 429 and return the cooldown it installs.
@@ -540,7 +808,7 @@ class LLMClient:
             PROVIDER_COOLDOWNS[self.provider] = time.time() + cooldown_time
         return cooldown_time
 
-    def _parse_response(self, data: dict, elapsed: float) -> LLMResponse:
+    def _parse_response(self, data: dict, elapsed: float, call_id: str = "") -> LLMResponse:
         """Normalize response JSON from Anthropic or OpenAI format."""
         with _STATE_LOCK:
             PROVIDER_CONSECUTIVE_429S.pop(self.provider, None)
@@ -549,6 +817,7 @@ class LLMClient:
         # Only the OpenAI-shaped response carries these; the Anthropic branch leaves them at their
         # defaults and falls back to the local estimator.
         authoritative_cost = None
+        refusal_text = ""
         generation_id = ""
         upstream_provider = ""
         model_resolved = ""
@@ -570,8 +839,16 @@ class LLMClient:
             prompt_tokens = (usage.get("input_tokens", 0) or 0) + cached_tokens + cache_write_tokens
             completion_tokens = usage.get("output_tokens", 0) or 0
             total_tokens = prompt_tokens + completion_tokens
-            # Anthropic spells it "max_tokens"; normalize onto the OpenAI vocabulary.
-            finish_reason = "length" if data.get("stop_reason") == "max_tokens" else "stop"
+            # Anthropic spells it "max_tokens"; normalize onto the OpenAI vocabulary. Anything
+            # else is carried through rather than flattened to "stop" -- "refusal" and
+            # "model_context_window_exceeded" both used to read as a clean completion.
+            anthropic_stop = (data.get("stop_reason") or "").strip()
+            if anthropic_stop == "max_tokens":
+                finish_reason = "length"
+            elif anthropic_stop in ("refusal", "model_context_window_exceeded"):
+                finish_reason = anthropic_stop
+            else:
+                finish_reason = "stop"
             # Anthropic does not break reasoning out of output_tokens; only whether it happened.
             reasoning_tokens = None
             reasoning_present = any(b.get("type") == "thinking" for b in data.get("content", []))
@@ -600,6 +877,9 @@ class LLMClient:
             # Present only because _inject_routing_and_caching asks for it; absent on providers
             # that do not report a cost, which is what the estimator fallback is for.
             authoritative_cost = usage.get("cost")
+            message = choices[0].get("message") if choices else None
+            refusal_field = message.get("refusal") if isinstance(message, dict) else None
+            refusal_text = refusal_field.strip() if isinstance(refusal_field, str) else ""
             generation_id = data.get("id") or ""
             upstream_provider = data.get("provider") or ""
             model_resolved = data.get("model") or ""
@@ -642,6 +922,7 @@ class LLMClient:
             model_resolved=model_resolved,
             duration_ms=duration_ms,
             authoritative_cost=authoritative_cost,
+            call_id=call_id,
         )
         if cost is not None:
             logger.info(f"{self.req_prefix}Cost ({cost_source}): ${cost:.5f}")
@@ -649,6 +930,16 @@ class LLMClient:
             logger.warning(f"{self.req_prefix}Cost unknown for {self.model} — no price available")
         if generation_id:
             logger.info(f"{self.req_prefix}Generation {generation_id} via {upstream_provider or 'unknown'}")
+
+        verdict = classify_structured(data, finish_reason=finish_reason, content=content)
+        if verdict.refused:
+            logger.warning(
+                f"{self.req_prefix}Provider reported a refusal "
+                f"(reason={verdict.reason}{', category=' + verdict.category if verdict.category else ''}). "
+                f"Raw body logged at debug for comparison against collected samples."
+            )
+            logger.debug(f"{self.req_prefix}Refused response body: {log_payload(data)}")
+            record_refusal_outcome(self.provider, self.model, verdict, stage="llm_client")
 
         return LLMResponse(
             content=content,
@@ -666,4 +957,8 @@ class LLMClient:
             model_resolved=model_resolved or self.model,
             duration_ms=duration_ms,
             finish_reason=finish_reason,
+            refused=verdict.refused,
+            refusal_reason=verdict.reason if verdict.refused else "",
+            refusal_category=verdict.category,
+            refusal_text=refusal_text if verdict.refused else "",
         )

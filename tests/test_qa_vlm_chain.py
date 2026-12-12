@@ -279,3 +279,46 @@ def test_a_call_that_lands_after_the_deadline_is_logged(caplog):
                 break
             time.sleep(0.05)
     assert any("past the deadline" in r.getMessage() for r in caplog.records)
+
+
+# The job's `qaVisionCrops` / `qaSkipUncroppable` settings. A box at (5000, 5000) lies outside the
+# 40x40 test page, which is one of the four ways a region cannot be cropped.
+
+OFF_PAGE = {"bboxX": 5000, "bboxY": 5000}
+
+
+def test_a_skipped_region_is_left_out_and_reported_with_its_reason(qa_env):
+    regions = [_region("u-a", 1), {**_region("u-b", 2), **OFF_PAGE}]
+    payload, prompts, _models = qa_env(
+        regions,
+        [{"results": [_verdict("1")], "uncertainChecks": []}],
+        {"qaVisionCrops": True, "qaSkipUncroppable": True},
+    )
+    assert payload["qaTargetIds"] == ["u-a"], "a skipped region is not a target"
+    assert payload["qaSkipped"] == [{"regionId": "u-b", "reason": "its box lies outside the page"}]
+    assert [r["regionId"] for r in payload["qaResults"]] == ["u-a"]
+    assert payload["qaResponseIntegrity"]["complete"] is True
+    assert "sheet of regions" in prompts[0]
+    assert '"regionId": "1"' in prompts[0]
+    assert '"regionId": "2"' not in prompts[0], "the model is not asked about a region it cannot see"
+
+
+def test_nothing_croppable_asks_no_model(qa_env):
+    regions = [{**_region("u-a", 1), **OFF_PAGE}, {**_region("u-b", 2), **OFF_PAGE}]
+    payload, prompts, _models = qa_env(regions, [], {"qaVisionCrops": True, "qaSkipUncroppable": True})
+    assert prompts == [], "an empty request is not sent"
+    assert payload["qaTargetIds"] == []
+    assert payload["qaResults"] == []
+    assert {entry["regionId"] for entry in payload["qaSkipped"]} == {"u-a", "u-b"}
+
+
+def test_without_skip_an_uncroppable_region_sends_the_whole_page(qa_env):
+    regions = [_region("u-a", 1), {**_region("u-b", 2), **OFF_PAGE}]
+    payload, prompts, _models = qa_env(
+        regions,
+        [{"results": [_verdict("1"), _verdict("2")], "uncertainChecks": []}],
+        {"qaVisionCrops": True},
+    )
+    assert "qaSkipped" not in payload
+    assert payload["qaTargetIds"] == ["u-a", "u-b"]
+    assert "sheet of regions" not in prompts[0], "the page went, not a sheet missing a region"

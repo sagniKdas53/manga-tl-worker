@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
 
+from tests.redo_models import scripted_redo
 from worker.handlers.redo import process_region_redo
 
 
@@ -65,14 +66,15 @@ def test_process_region_redo_translation(mock_dl, mock_req):
     mock_req.get.return_value = mock_res
     mock_dl.return_value = b"image_data"
 
-    with patch("worker.handlers.redo.translate_text") as mock_tl:
-        mock_tl.return_value = "world"
+    with scripted_redo({("P", "full"): "world"}):
         process_region_redo(
             {
                 "imageId": "img1",
                 "regionId": "r1",
                 "redoType": "translation",
                 "targetLanguage": "en",
+                "tlProvider": "openrouter",
+                "tlModel": "P",
             }
         )
 

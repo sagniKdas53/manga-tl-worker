@@ -183,6 +183,30 @@ def candidate_rank(model: dict[str, Any]) -> tuple[float, int, str]:
     return (score if score is not None else -1.0, int(model.get("created") or 0), str(model.get("id") or ""))
 
 
+def openrouter_reasoning(model: dict[str, Any]) -> dict[str, Any] | None:
+    """The model's reasoning capability in the catalog's shape, or None when nothing is known.
+
+    OpenRouter publishes ``reasoning`` (supported_efforts, mandatory, supports_max_tokens,
+    default_effort) per model. A model that lists its parameters without ``reasoning`` does not
+    reason: ``{}``. One that takes ``reasoning`` but publishes no details is unrestricted.
+    """
+    published = model.get("reasoning")
+    parameters = model.get("supported_parameters")
+    if isinstance(published, dict):
+        capability: dict[str, Any] = {"mandatory": bool(published.get("mandatory"))}
+        efforts = published.get("supported_efforts")
+        if isinstance(efforts, list):
+            capability["supportedEfforts"] = [e for e in efforts if isinstance(e, str)]
+        if published.get("supports_max_tokens"):
+            capability["supportsMaxTokens"] = True
+        if isinstance(published.get("default_effort"), str):
+            capability["defaultEffort"] = published["default_effort"]
+        return capability
+    if isinstance(parameters, list):
+        return {"mandatory": False} if "reasoning" in parameters else {}
+    return None
+
+
 def openrouter_entry(model: dict[str, Any], *, managed: bool) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "id": model["id"],
@@ -190,6 +214,9 @@ def openrouter_entry(model: dict[str, Any], *, managed: bool) -> dict[str, Any]:
         "free": is_openrouter_free(model),
         "pricing": openrouter_pricing(model),
     }
+    reasoning = openrouter_reasoning(model)
+    if reasoning is not None:
+        entry["reasoning"] = reasoning
     if managed:
         entry["managedBy"] = MANAGED_BY
     return entry

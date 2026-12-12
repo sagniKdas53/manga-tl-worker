@@ -350,7 +350,7 @@ def test_translate_text_providers(mock_cloud):
         for prov in ["openrouter", "gemini", "openai", "nvidia", "anthropic"]:
             mock_tl.provider = prov
             res = translate_text("ja text", source_lang="ja", target_lang="en")
-            assert "hello" in res
+            assert res is not None and "hello" in res
 
 
 # --- AUDIT-W9: local JSON mode was never actually enforced ---------------------------------------

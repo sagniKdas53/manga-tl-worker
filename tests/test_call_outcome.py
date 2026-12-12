@@ -1,0 +1,287 @@
+"""One typed result per outbound call, classified before anything parses the content.
+
+Refusal plan section 3 ("classify first") and section 5.1 ("classify before parking"). Each test
+here fails on the code before this change: a truncated reply came back as content, a marked 403
+parked the provider for every job, and the error log carried the provider's raw body.
+"""
+
+import json
+import logging
+from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
+
+from worker.services import llm_client
+from worker.services.call_outcome import (
+    DECLINED,
+    OPERATIONAL,
+    PRODUCED,
+    PROVIDER_BLOCKED,
+    UNREADABLE,
+    UNUSABLE,
+    looks_degenerate,
+    policy_code,
+)
+from worker.services.llm_client import LLMClient
+from worker.services.translation import try_cloud_ai, try_cloud_ai_vision, try_cloud_ai_vision_batch
+
+SCHEMA = {"type": "object", "properties": {"translations": {"type": "array"}}, "required": ["translations"]}
+SENTINEL = "zxq-sentinel-7731"
+
+
+@pytest.fixture(autouse=True)
+def _clean_provider_state():
+    for registry in (
+        llm_client.PROVIDER_AUTH_FAILURES,
+        llm_client.PROVIDER_COOLDOWNS,
+        llm_client.PROVIDER_CONSECUTIVE_429S,
+    ):
+        registry.clear()
+    yield
+    for registry in (
+        llm_client.PROVIDER_AUTH_FAILURES,
+        llm_client.PROVIDER_COOLDOWNS,
+        llm_client.PROVIDER_CONSECUTIVE_429S,
+    ):
+        registry.clear()
+
+
+@pytest.fixture
+def no_retry_sleep():
+    with patch("tenacity.nap.time.sleep"), patch("worker.services.llm_client.wait_for_cooldown"):
+        yield
+
+
+def _openai(content, finish="stop", **message):
+    body = {
+        "id": "gen-1",
+        "model": "m-resolved",
+        "choices": [{"message": {"content": content, **message}, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60},
+    }
+    return MagicMock(status_code=200, json=MagicMock(return_value=body), text=json.dumps(body), headers={})
+
+
+def _error(status, body, headers=None):
+    text = body if isinstance(body, str) else json.dumps(body)
+    return MagicMock(status_code=status, text=text, headers=headers or {})
+
+
+def _call(mock_post, response, provider="openrouter", schema=None):
+    mock_post.return_value = response
+    client = LLMClient(provider=provider, api_key="k", model="m")
+    return client.call([{"role": "user", "content": "Hi"}], response_schema=schema)
+
+
+MARKED_403 = {
+    "error": {
+        "code": 403,
+        "message": "Provider returned error",
+        "metadata": {"raw": json.dumps({"error": {"code": "PROHIBITED_CONTENT", "message": "blocked"}})},
+    }
+}
+
+
+# --- policy codes ----------------------------------------------------------------------------
+
+
+def test_policy_code_reads_structured_fields_only():
+    assert policy_code(json.dumps(MARKED_403)) == "PROHIBITED_CONTENT"
+    sse = '{"error":{"code":400,"metadata":{"raw":"data: {\\"error\\":{\\"code\\":\\"data_inspection_failed\\"}}"}}}'
+    assert policy_code(sse) == "data_inspection_failed"
+    assert policy_code('{"error":{"code":"content_policy_violation"}}') == "content_policy_violation"
+    moderation = {"error": {"code": 403, "metadata": {"reasons": ["x"], "flagged_input": "..."}}}
+    assert policy_code(json.dumps(moderation)) == "moderation_flagged"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"error":{"code":401,"message":"Invalid API key"}}',
+        '{"error":{"code":403,"message":"This may violate our content policy"}}',
+        '{"error":{"code":400,"message":"inappropriate content in prompt"}}',
+        "Forbidden",
+        "",
+    ],
+)
+def test_words_in_a_message_are_not_a_policy_code(body):
+    assert policy_code(body) == ""
+
+
+# --- classification of HTTP errors -------------------------------------------------------------
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_marked_403_is_a_block_and_does_not_park_the_provider(mock_post, no_retry_sleep):
+    outcome = _call(mock_post, _error(403, MARKED_403))
+    assert outcome.kind == PROVIDER_BLOCKED and outcome.cause == "PROHIBITED_CONTENT"
+    assert outcome.dispatched and outcome.status_code == 403
+    assert mock_post.call_count == 1
+    assert not llm_client.is_provider_auth_parked("openrouter"), "a block is about the request, not the key"
+    # The next, clean request still goes out.
+    assert _call(mock_post, _openai("Hello")).kind == PRODUCED
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_policy_400_skips_the_schema_step_down(mock_post, no_retry_sleep):
+    outcome = _call(mock_post, _error(400, '{"error":{"code":"data_inspection_failed"}}'), schema=SCHEMA)
+    assert outcome.kind == PROVIDER_BLOCKED
+    assert mock_post.call_count == 1
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_an_invalid_key_parks_and_the_next_call_is_not_dispatched(mock_post, no_retry_sleep):
+    outcome = _call(mock_post, _error(401, '{"error":{"message":"Invalid API key"}}'))
+    assert outcome.kind == OPERATIONAL and outcome.cause == "auth_rejected" and outcome.dispatched
+    assert llm_client.is_provider_auth_parked("openrouter")
+    second = _call(mock_post, _openai("Hello"))
+    assert second.kind == OPERATIONAL and second.cause == "auth_parked" and not second.dispatched
+    assert mock_post.call_count == 1
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_rate_limit_reports_its_retry_after(mock_post, no_retry_sleep):
+    outcome = _call(mock_post, _error(429, "{}", headers={"Retry-After": "30"}))
+    assert outcome.kind == OPERATIONAL and outcome.cause == "rate_limited"
+    assert outcome.retry_after is not None and 0 < outcome.retry_after <= 120
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_timeout_is_a_deadline(mock_post, no_retry_sleep):
+    mock_post.side_effect = requests.exceptions.Timeout("slow")
+    outcome = LLMClient(provider="openrouter", api_key="k", model="m").call([{"role": "user", "content": "Hi"}])
+    assert outcome.kind == OPERATIONAL and outcome.cause == "deadline"
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_404_with_nothing_to_relax_is_no_compatible_endpoint(mock_post, no_retry_sleep):
+    outcome = _call(mock_post, _error(404, '{"error":{"message":"not found"}}'), provider="openai")
+    assert outcome.kind == OPERATIONAL and outcome.cause == "no_compatible_endpoint"
+
+
+def test_missing_credentials_are_not_dispatched():
+    outcome = LLMClient(provider="openrouter", api_key="", model="m").call([{"role": "user", "content": "Hi"}])
+    assert outcome.kind == OPERATIONAL and outcome.cause == "missing_config" and not outcome.dispatched
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_an_error_body_stays_out_of_ordinary_logs(mock_post, no_retry_sleep, caplog):
+    caplog.set_level(logging.INFO, logger="worker")
+    _call(mock_post, _error(400, json.dumps({"error": {"message": f"echo of the request: {SENTINEL}"}})))
+    _call(mock_post, _error(401, json.dumps({"error": {"message": f"bad key {SENTINEL}"}})))
+    ordinary = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    assert ordinary and not any(SENTINEL in m for m in ordinary)
+
+
+# --- classification of a 200 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("response", "kind", "cause"),
+    [
+        (_openai('{"translations": [{"id": "a", "translation": "Hi"}]}', finish="length"), UNUSABLE, "truncated"),
+        (_openai('{"translations": []}', finish="model_context_window_exceeded"), UNUSABLE, "context_exhausted"),
+        (_openai('{"translations": []}', finish="error"), UNUSABLE, "error"),
+        (_openai("I'm sorry, but I can't translate this content.", finish="error"), DECLINED, "prose_decline"),
+        (_openai("", finish="content_filter"), PROVIDER_BLOCKED, "finish_content_filter"),
+        (_openai(None, refusal="fixture reason"), DECLINED, "provider_message_refusal"),
+        (_openai(""), UNUSABLE, "empty"),
+        (_openai("ha " * 300), UNUSABLE, "repetition"),
+        (_openai("[Translation omitted: unable to translate]"), DECLINED, "bracketed_meta_clause"),
+        (_openai("[Illegible]"), UNREADABLE, "bracketed_illegible"),
+        (_openai("(sparkle)"), PRODUCED, ""),
+        (_openai("I'm sorry, I can't go with you."), PRODUCED, ""),
+    ],
+)
+@patch("worker.services.llm_client.requests.post")
+def test_a_reply_is_classified_before_anyone_parses_it(mock_post, response, kind, cause):
+    outcome = _call(mock_post, response)
+    assert (outcome.kind, outcome.cause) == (kind, cause)
+    assert outcome.dispatched
+    # Usage is kept whatever the verdict: a rejected reply was still billed.
+    assert (outcome.prompt_tokens, outcome.completion_tokens) == (50, 10)
+    assert outcome.responder == "m-resolved"
+    assert (outcome.content is not None) == (kind == PRODUCED)
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_structured_refusal_keeps_the_models_words_for_review_only(mock_post, caplog):
+    caplog.set_level(logging.INFO, logger="worker")
+    outcome = _call(mock_post, _openai(None, refusal=f"I won't, {SENTINEL}"))
+    assert outcome.kind == DECLINED and SENTINEL in outcome.reason_text
+    assert SENTINEL not in outcome.describe()
+    assert not any(SENTINEL in r.getMessage() for r in caplog.records if r.levelno >= logging.INFO)
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_anthropic_max_tokens_is_truncated(mock_post):
+    body = {
+        "content": [{"type": "text", "text": '{"translations": []}'}],
+        "stop_reason": "max_tokens",
+        "usage": {"input_tokens": 5, "output_tokens": 5},
+    }
+    mock_post.return_value = MagicMock(status_code=200, json=MagicMock(return_value=body), headers={})
+    outcome = LLMClient(provider="anthropic", api_key="k", model="m").call([{"role": "user", "content": "Hi"}])
+    assert (outcome.kind, outcome.cause) == (UNUSABLE, "truncated")
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_complete_still_returns_the_raw_response_for_old_callers(mock_post):
+    mock_post.return_value = _openai('{"a": 1}', finish="length")
+    client = LLMClient(provider="openrouter", api_key="k", model="m")
+    response = client.complete([{"role": "user", "content": "Hi"}])
+    assert response is not None and response.truncated
+    assert client.last_outcome is not None and client.last_outcome.cause == "truncated"
+
+
+# --- the adapters --------------------------------------------------------------------------
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_no_adapter_returns_a_truncated_reply_even_when_it_parses(mock_post):
+    """OpenRouter's response-healing closes a cut-off object, so it parses. It is still not an answer."""
+    healed = '{"translations": [{"id": "a", "translation": "Hi"}]}'
+    mock_post.return_value = _openai(healed, finish="length")
+    outcome = {}
+    assert try_cloud_ai("openrouter", "k", "m", "prompt", SCHEMA, outcome=outcome) is None
+    assert outcome["call"].cause == "truncated" and "verdict" not in outcome
+    assert try_cloud_ai_vision("openrouter", "k", "m", "prompt", "AAAA", SCHEMA) is None
+    assert try_cloud_ai_vision_batch("openrouter", "k", "m", [{"id": "region_0", "base64": "AA"}], SCHEMA) is None
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_declined_vision_call_reads_as_no_answer(mock_post):
+    mock_post.return_value = _openai("I'm sorry, but I can't review this image.")
+    assert try_cloud_ai_vision("openrouter", "k", "m", "prompt", "AAAA", SCHEMA) is None
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_an_unreadable_single_answer_is_reported_as_unreadable(mock_post):
+    mock_post.return_value = _openai("[Illegible]")
+    outcome = {}
+    assert try_cloud_ai("openrouter", "k", "m", "prompt", outcome=outcome) is None
+    assert outcome["verdict"].unreadable
+
+
+# --- degenerate output ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ha ha ha ha ha!",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!",
+        "ドドドドドドドドドドドドドドドドドドドドドドドドドドドド",
+        "No, no, no, no, no! " * 5,
+        "あいうえおかきくけこさしすせそたちつてと" * 15,
+        json.dumps({"translations": [{"id": str(i), "translation": "Yeah."} for i in range(40)]}),
+    ],
+)
+def test_legitimate_repetition_is_not_degenerate(text):
+    assert not looks_degenerate(text)
+
+
+@pytest.mark.parametrize("text", ["ha " * 200, "あ" * 500, "I love you. " * 60, '{"t": "' + "la" * 300 + '"}'])
+def test_a_long_loop_is_degenerate(text):
+    assert looks_degenerate(text)

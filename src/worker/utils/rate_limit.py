@@ -7,6 +7,7 @@ import time
 import requests
 
 from worker.config import get_stage, logger, redis_client
+from worker.services.late_usage import new_call_id, route_record
 
 RATE_LIMIT_LOCK = threading.Lock()
 PROVIDER_LAST_REQUEST_TIME = {}
@@ -365,8 +366,13 @@ def record_llm_call(
     stage="",
     duration_ms=None,
     authoritative_cost=None,
+    call_id="",
 ):
     """Record one LLM call against the current job and return (cost, cost_source).
+
+    `call_id` is the call's immutable ID (one is made here when the caller has none). Inside a
+    deadline-bound call that has been abandoned, the record goes to the late-usage endpoint instead
+    of the job's list (see services/late_usage.py); the backend dedupes both on the call ID.
 
     `authoritative_cost` is the provider's own figure (OpenRouter returns it as usage.cost when the
     request asks for it). It wins over any local estimate: it already accounts for which endpoint
@@ -407,11 +413,16 @@ def record_llm_call(
         # since it was added.
         "stage": stage or get_stage(),
         "duration_ms": duration_ms,
+        "call_id": call_id or new_call_id(),
     }
 
-    with COSTS_LOCK:
-        _current_job_costs().append(cost_info)
+    costs = _current_job_costs()
 
+    def append(entry):
+        with COSTS_LOCK:
+            costs.append(entry)
+
+    route_record(cost_info, append)
     return cost, source
 
 

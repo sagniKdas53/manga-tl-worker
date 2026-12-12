@@ -1,23 +1,26 @@
 import base64
 import contextvars
 import copy
+import functools
 import hashlib
 import io
 import json
 import logging
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
 import requests
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from worker.config import (
     CALLBACK_URL,
     QA_CONFIG,
     QA_MODE,
     QA_VLM_FALLBACK_MODELS,
+    QA_VLM_TILE_MARGIN,
     backend_headers,
     is_usable_model,
     log_payload,
@@ -25,6 +28,18 @@ from worker.config import (
     redis_client,
 )
 from worker.provider_config import get_config_loader
+from worker.services.deadlines import deadline_for, record_miss, record_timely
+from worker.services.job_outcome import mark_settled_by_callback
+from worker.services.late_usage import CallScope, abandon, run_in_scope, target_from_attempt
+from worker.services.llm_client import PROVIDER_COOLDOWNS, provider_park_remaining
+from worker.services.qa_coverage import LOCAL, fill_coverage
+from worker.services.refusal import (
+    agreeing_outputs,
+    classify_structured,
+    classify_text,
+    record_refusal_outcome,
+    refusal_counts,
+)
 from worker.services.region_policy import select_region_action
 from worker.services.translation import (
     try_cloud_ai,
@@ -42,44 +57,126 @@ logger = logging.getLogger(__name__)
 QA_VLM_MODEL_DEADLINE_S = float(os.environ.get("QA_VLM_MODEL_DEADLINE_S", "55"))
 
 
-def _ask_vlm_with_deadline(label, fn, *args):
-    """Run one vision QA call, giving up on it after QA_VLM_MODEL_DEADLINE_S.
+# Refusal plan §6: an abandoned call still holds a thread until its own HTTP timeouts end it. Each
+# deadline-bound call reserves a slot before it starts and gives it back when its thread finishes,
+# on time or not. A job runs one vision call at a time, so the jobs' own calls need at most
+# MAX_CONCURRENT_JOBS slots; QA_LATE_CALLS_MAX more are room for calls past their deadline. With
+# every slot taken, the next call is skipped (reason ``late_backlog``) instead of starting another
+# thread, so one slow endpoint cannot use up the worker's capacity.
+def _env_int(key: str, default: int) -> int:
+    # worker.concurrency's parsing: an empty or invalid value falls back to the default.
+    try:
+        return int(os.environ.get(key, "").strip())
+    except ValueError:
+        return default
 
-    The call runs in its own thread, in a copy of this job's context so its cost still lands on
-    this job. Python can't stop a thread, so a call that misses the deadline is abandoned, not
-    cancelled: it finishes on its own (bounded by the per-request timeouts) and its reply is
-    dropped. The next model in the chain starts straight away.
+
+QA_LATE_CALLS_MAX = max(1, _env_int("QA_LATE_CALLS_MAX", 4))
+# The same setting worker.concurrency reads (not imported: that module imports the job runner).
+MAX_CONCURRENT_JOBS = max(1, _env_int("CONCURRENT_JOBS", _env_int("CONCURRENT_WORKERS", 5)))
+_LATE_LOCK = threading.Lock()
+_calls_in_flight = 0
+
+
+def _call_capacity() -> int:
+    return MAX_CONCURRENT_JOBS + QA_LATE_CALLS_MAX
+
+
+def calls_in_flight() -> int:
+    with _LATE_LOCK:
+        return _calls_in_flight
+
+
+def _reserve_call_slot() -> bool:
+    global _calls_in_flight
+    with _LATE_LOCK:
+        if _calls_in_flight >= _call_capacity():
+            return False
+        _calls_in_flight += 1
+        return True
+
+
+def _release_call_slot(_future=None) -> None:
+    global _calls_in_flight
+    with _LATE_LOCK:
+        _calls_in_flight = max(0, _calls_in_flight - 1)
+
+
+def _rate_limited_now(provider) -> bool:
+    """A 429 cooldown or a parked key on the provider: a miss then is not the model being slow."""
+    if not provider:
+        return False
+    return PROVIDER_COOLDOWNS.get(provider, 0.0) > time.time() or provider_park_remaining(provider) > 0
+
+
+def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
+    """Run one vision QA call, giving up on it at its deadline.
+
+    The deadline is the model's own (``services/deadlines.py``: an explicit per-model override,
+    else QA_VLM_MODEL_DEADLINE_S, raised only by the opt-in adaptive rule). The call runs in its own
+    thread, in a copy of this job's context so its cost still lands on this job. Python can't stop
+    a thread, so a call that misses the deadline is abandoned, not cancelled: it finishes on its
+    own (bounded by the per-request timeouts), its reply is dropped, and its usage is reported late
+    to the backend under its call ID (``services/late_usage.py``). The next model starts at once.
 
     Only cloud calls go through here. A local call holds the local-LLM lock, and an abandoned one
     would still take it after the deadline, so local models run without one.
+
+    ``outcome``, when given, gets ``"deadline": True`` for a call abandoned at the deadline, or
+    ``"late_backlog": True`` for one not started because every call slot is taken.
     """
+    if not _reserve_call_slot():
+        logger.warning(
+            f"[QA] VLM '{label}' skipped: all {_call_capacity()} call slots are taken "
+            f"(calls past their deadline are still running)"
+        )
+        if outcome is not None:
+            outcome["late_backlog"] = True
+        return None
+    deadline = deadline_for(provider, label, QA_VLM_MODEL_DEADLINE_S)
+    scope = CallScope(target_from_attempt(), label=label)
     start = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qa-vlm")
-    future = pool.submit(contextvars.copy_context().run, fn, *args)
     try:
-        reply = future.result(timeout=QA_VLM_MODEL_DEADLINE_S)
+        future = pool.submit(contextvars.copy_context().run, run_in_scope, scope, fn, *args)
+    except BaseException:
+        _release_call_slot()
+        pool.shutdown(wait=False)
+        raise
+    # The slot is held for as long as the thread runs, whether or not the deadline passes first.
+    future.add_done_callback(_release_call_slot)
+    try:
+        reply = future.result(timeout=deadline)
     except FutureTimeout:
-        logger.warning(
-            f"[QA] VLM '{label}' gave no answer within {QA_VLM_MODEL_DEADLINE_S:.0f}s; moving on to the next model"
-        )
-        future.add_done_callback(lambda _f: _log_late_vlm_call(label, start))
+        abandon(scope)
+        logger.warning(f"[QA] VLM '{label}' gave no answer within {deadline:.0f}s; moving on to the next model")
+        future.add_done_callback(lambda _f: _late_call_done(label, start, scope))
+        if outcome is not None:
+            outcome["deadline"] = True
+        if not _rate_limited_now(provider):
+            record_miss(provider, label, deadline)
         return None
     except Exception as e:
         logger.error(f"[QA] VLM '{label}' failed after {time.monotonic() - start:.1f}s: {e}")
         return None
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    record_timely(provider, label)
     outcome = "answered" if reply else "gave no usable reply"
     logger.info(f"[QA] VLM '{label}' {outcome} in {time.monotonic() - start:.1f}s")
     return reply
 
 
-def _log_late_vlm_call(label, start):
-    # The abandoned call may still be billed. If it lands after this job has reported its usage,
-    # that cost is missing from the job's totals; this line is the only trace of it.
+def _late_call_done(label, start, scope):
+    _log_late_vlm_call(label, start, scope)
+
+
+def _log_late_vlm_call(label, start, scope=None):
+    # Its reply was dropped. Its usage, if it reported any, went to the late-usage endpoint.
+    calls = ", ".join(c for c in (scope.late_calls if scope else []) if c) or "none recorded"
     logger.warning(
         f"[QA] VLM '{label}' finished {time.monotonic() - start:.1f}s after it started, past the deadline; "
-        "its reply was dropped and its cost may be missing from this job's usage report"
+        f"its reply was dropped and its usage reported late (calls: {calls})"
     )
 
 
@@ -278,6 +375,21 @@ def _unique_by_region(items):
     return [item for item in items if isinstance(item, dict) and counts.get(item.get("regionId")) == 1]
 
 
+def _qa_llm_model_chain(job_data, provider):
+    """Models to try for text-only QA, in order. The mirror of :func:`_qa_vlm_model_chain`.
+
+    ``QA_LLM_MODEL_LIST`` was parsed into ``QA_CONFIG.llm_model_list`` and then read by nobody:
+    text QA's only fallback was "the global default, if it differs", so a deployment that listed
+    three QA models used one.
+    """
+    primary = job_data.get("qaLlmModel") or QA_CONFIG.llm_model or ""
+    chain = [primary]
+    if job_data.get("useFallbackModels", True) and QA_CONFIG.provider == provider:
+        chain += [m for m in (QA_CONFIG.llm_model, *getattr(QA_CONFIG, "llm_model_list", [])) if m]
+    seen = set()
+    return [m for m in chain if not (m in seen or seen.add(m))]
+
+
 def _qa_vlm_model_chain(job_data, provider):
     """Models to try, in order: the page's configured model, then the deployment's fallbacks.
 
@@ -287,10 +399,44 @@ def _qa_vlm_model_chain(job_data, provider):
     # "" stands for the provider's own qaVLM default, which _resolve_qa_model looks up.
     primary = job_data.get("qaVlmModel") or QA_CONFIG.vlm_model or ""
     chain = [primary]
-    if job_data.get("useFallbackModels", True) and QA_CONFIG.provider == provider:
-        chain += [m for m in (QA_CONFIG.vlm_model, *QA_VLM_FALLBACK_MODELS) if m]
+    same_provider = QA_CONFIG.provider == provider
+    if job_data.get("useFallbackModels", True):
+        if "qaVlmFallbackModels" in job_data:
+            # Refusal plan §4: the job's snapshot of "Vision QA models to try next", already
+            # resolved for this provider, wins -- an empty saved list included.
+            raw = job_data.get("qaVlmFallbackModels")
+            chain += [str(m).strip() for m in (raw if isinstance(raw, list) else []) if str(m or "").strip()]
+            if same_provider and QA_CONFIG.vlm_model:
+                chain.append(QA_CONFIG.vlm_model)
+        elif same_provider:
+            chain += [m for m in (QA_CONFIG.vlm_model, *QA_VLM_FALLBACK_MODELS) if m]
     seen = set()
     return [m for m in chain if not (m in seen or seen.add(m))]
+
+
+def _local_model_permitted(provider, env_key):
+    """The configured local model for the last rung, or "" when none may be used."""
+    local_model = os.environ.get(env_key, "").strip()
+    if not local_model:
+        return ""
+    disabled = os.environ.get("DISABLE_LOCAL_LLM", "").strip().lower() in ("true", "1", "yes")
+    return local_model if provider in ("ollama", "lmstudio") or not disabled else ""
+
+
+def _usable_reply(provider, model, response, *, stage, outcome, expect_json=True):
+    """The reply when it can be read as a verdict, else None with the reason left in ``outcome``.
+
+    A decline that arrived as a well-formed reply (prose, or a JSON refusal) is recorded as a
+    refusal and moves the chain on; it is never asked again on the model that gave it.
+    """
+    if not response:
+        return None
+    verdict = classify_structured({}, expected_json=expect_json, content=response)
+    if verdict.usable:
+        return response
+    record_refusal_outcome(provider, model, verdict, stage=stage)
+    outcome["refused"] = True
+    return None
 
 
 def _qa_response_integrity(results, ocr_regions):
@@ -380,7 +526,7 @@ def _judged_artifact(job_data, artifact=None, render_result=None):
     }
 
 
-def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_result=None):
+def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_result=None, skipped=None, stages=None):
     """Fields the backend needs to tell a complete verdict set from a truncated or stale one.
 
     The backend, not this worker, decides whether QA passed: it compares the verdicts against
@@ -391,9 +537,79 @@ def _qa_accounting(job_data, raw_results, qa_regions, *, judged=True, render_res
         "qaTargetIds": sorted(str(region["id"]) for region in qa_regions if region.get("id")),
         "qaResponseIntegrity": _qa_response_integrity(raw_results, qa_regions),
     }
+    if stages:
+        # Refusal plan §6: what each review stage asked, of which model, and how it ended. Codes,
+        # counts and timings only; the backend names the last rung in an incomplete QA's error.
+        accounting["qaResponseIntegrity"]["stages"] = stages
+    if skipped:
+        # Regions deliberately left out of vision QA (`qaSkipUncroppable`). The backend counts them
+        # as accounted for and flags each for a person, instead of treating them as a gap.
+        accounting["qaSkipped"] = skipped
     if judged:
         accounting["judgedArtifact"] = _judged_artifact(job_data, render_result=render_result)
     return accounting
+
+
+def _verdict_refusal(result):
+    """Why this QA verdict looks like the model declining, or "" when it looks like a verdict.
+
+    Checks every field the backend would act on, not just the corrected text: a refusal in
+    `qaFeedback` alone still routes a re-translation, and `correctedSourceText` is written
+    straight over the region's source text.
+
+    An unreadable note (``[Illegible]``) is screened out of the *replacement* fields only, where it
+    would be written over the page. In `qaFeedback` it is the model reporting on the source --
+    exactly what a re-OCR escalation says -- and dropping it lost the escalation it came with.
+    """
+    for field, value in (
+        ("directFix.correctedText", (result.get("directFix") or {}).get("correctedText")),
+        ("escalation.correctedSourceText", (result.get("escalation") or {}).get("correctedSourceText")),
+        ("qaFeedback", result.get("qaFeedback")),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            continue
+        verdict = classify_text(value)
+        if verdict.refused or (verdict.unreadable and field != "qaFeedback"):
+            return f"{field}:{verdict.outcome}/{verdict.reason}"
+    return ""
+
+
+def _drop_agreeing_feedback(results, ocr_regions, label="LLM"):
+    """Drop one note repeated over *most* of the page, on regions whose source text differs.
+
+    A blanket refusal comes back as the same sentence for every region. That signature is
+    phrasing-independent, so it catches wordings no pattern lists -- which is the whole point of
+    having it, since a note that *is* recognisable has already been dropped by `_verdict_refusal`.
+
+    Two guards keep it off legitimate work. The source texts must differ, so the same note on a
+    genuinely repeated line is kept. And the group must cover most of the verdicts returned: a
+    systematic observation about three bad lines is QA doing its job, whereas the same sentence on
+    nearly every region is the model declining the page wholesale. Requiring the note to look
+    refusal-flavoured was the obvious third guard and is deliberately absent -- the old lexical
+    screen only knows translation verbs, so it would never fire on a QA refusal and the check
+    would be dead code.
+    """
+    actionable = [r for r in results if isinstance(r, dict) and r.get("qaStatus") in ("failed", "direct_fix")]
+    if len(actionable) < 3:
+        return results
+    source_by_id = {str(r.get("id")): (r.get("text") or "") for r in ocr_regions if r.get("id")}
+    pairs = [
+        (r.get("regionId"), source_by_id.get(str(r.get("regionId")), ""), (r.get("qaFeedback") or ""))
+        for r in actionable
+    ]
+    # "Most of the page" is measured against every verdict returned, passes included. Measured
+    # against the actionable verdicts alone, three real failures sharing one note on a ten-region
+    # page were three out of three -- "all of them" -- and were dropped as a refusal.
+    returned = sum(1 for r in results if isinstance(r, dict))
+    suspicious = set(agreeing_outputs(pairs, min_items=max(3, (returned * 2 + 2) // 3)))
+    if not suspicious:
+        return results
+    logger.warning(
+        f"[QA] {len(suspicious)} of {len(actionable)} actionable {label} verdict(s) repeat one "
+        "identical feedback string across regions with different source text -- the shape of a "
+        "blanket in-JSON refusal; dropping them rather than acting on them."
+    )
+    return [r for r in results if r.get("regionId") not in suspicious]
 
 
 def _sanitize_qa_results(results, ocr_regions, label="LLM"):
@@ -426,6 +642,22 @@ def _sanitize_qa_results(results, ocr_regions, label="LLM"):
         if r.get("qaStatus") not in VALID_QA_STATUSES:
             discarded.append(f"bad qaStatus {r.get('qaStatus')!r} for {region_id}")
             continue
+        # A refusal-shaped verdict is *no verdict*, never a failing one.
+        #
+        # This function validated structure and never content, so a QA model that declined the
+        # page could still steer it: a `directFix.correctedText` that was a refusal got written
+        # into layer_elements.text and ocr_regions.translated_text (apply_direct_fix), and from
+        # there into the next page's "Previous Page Dialogue". A bare `failed` sets needs_retry,
+        # which re-runs page translation -- so QA deciding it would not look at a page was enough
+        # to put a correct line through the whole ladder again.
+        #
+        # Dropping the result is the conservative move in both directions: the backend reads an
+        # absent verdict as "QA did not run" rather than as a pass, so nothing is overwritten,
+        # hidden or re-translated on the strength of a refusal.
+        refusal = _verdict_refusal(r)
+        if refusal:
+            discarded.append(f"refusal-shaped verdict for {region_id} ({refusal})")
+            continue
         kept.append(r)
 
     if discarded:
@@ -443,6 +675,8 @@ def _sanitize_qa_results(results, ocr_regions, label="LLM"):
 
     # A `failed` verdict with no escalation gives the backend nothing to act on, so it falls back
     # to re-translating the same source text. Surface it; the schema now requires the object.
+    kept = _drop_agreeing_feedback(kept, ocr_regions, label=label)
+
     unactionable = [r["regionId"] for r in kept if r.get("qaStatus") == "failed" and not r.get("escalation")]
     if unactionable:
         logger.error(
@@ -541,10 +775,12 @@ def _resolve_qa_model(prov: str, api_key: str | None, user_model: str | None, ta
     return model
 
 
-def _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy):
+def _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy, outcome=None):
     """Text QA against any provider in config/providers.json."""
     model = _resolve_qa_model(prov, api_key, user_model, "qaLLM")
     if not model:
+        if outcome is not None:
+            outcome["no_model"] = True
         return None
     try:
         return try_cloud_ai(
@@ -554,16 +790,19 @@ def _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy):
             prompt,
             QA_JSON_SCHEMA,
             routing_strategy=routing_strategy,
+            **({"outcome": outcome} if outcome is not None else {}),
         )
     except Exception as e:
         logger.error(f"[QA] LLM QA via '{prov}' with model '{model}' failed: {e}")
         return None
 
 
-def _qa_cloud_vlm(prov, api_key, user_model, prompt, base64_image, routing_strategy, schema=None):
+def _qa_cloud_vlm(prov, api_key, user_model, prompt, base64_image, routing_strategy, schema=None, outcome=None):
     """Vision QA against any provider in config/providers.json."""
     model = _resolve_qa_model(prov, api_key, user_model, "qaVLM")
     if not model:
+        if outcome is not None:
+            outcome["no_model"] = True
         return None
     try:
         return try_cloud_ai_vision(
@@ -574,6 +813,7 @@ def _qa_cloud_vlm(prov, api_key, user_model, prompt, base64_image, routing_strat
             base64_image,
             schema or QA_JSON_SCHEMA,
             routing_strategy=routing_strategy,
+            **({"outcome": outcome} if outcome is not None else {}),
         )
     except Exception as e:
         logger.error(f"[QA] VLM QA via '{prov}' with model '{model}' failed: {e}")
@@ -630,6 +870,52 @@ def process_qa(job_data):
         _auto_pass_all(job_data)
 
 
+def _hybrid_text_prompt(regions_metadata, only_ids=None):
+    """The hybrid text review prompt. ``only_ids`` narrows the answer to the regions a later rung
+    is asked about; the whole page's metadata stays in the prompt for conversation flow."""
+    only_clause = ""
+    if only_ids is not None:
+        only_clause = (
+            "\nThe other regions are context only. Return results ONLY for these regionIds: "
+            f"{json.dumps(list(only_ids), ensure_ascii=False)}\n"
+        )
+    return f"""You are an expert bilingual Japanese-to-English manga translator and QA reviewer.
+Your job is to evaluate translation quality and conversation flow based on text-only metadata.
+
+For each region in the provided metadata, evaluate and check if:
+1. The English translation is accurate, natural, and contextually appropriate compared to the original Japanese OCR text.
+2. The conversation flow between dialogue regions feels coherent.
+3. The original Japanese OCR transcription was bad/inaccurate:
+   - If you can deduce the correct text, flag with ocrBad=true and provide correctedSourceText.
+   - If the OCR text is garbage (like misread sound effects) and you CANNOT deduce it, flag needsReOcr=true.
+   - If the region is completely unfixable or obscured, flag needsManualIntervention=true.
+4. The reading order/bubble sequence is incorrect (flag with orderBad=true and provide suggestedReadingOrderIndex).
+
+Status categories:
+- "passed": No correction needed. Leave "qaFeedback" empty, or a few words at most.
+- "direct_fix": If you have a better translation, output it directly. You must supply "directFix" object with correctedText. You MUST also provide detailed reasoning in "qaFeedback".
+{REJECT_SFX_RULE}
+- "failed": Translation error requiring a translation re-run. Specify "qaFeedback" with detailed correction notes/feedback to guide the re-translation. Your output must be strictly better. Do not send back the exact same text if flagging an error.
+
+IMPORTANT: "qaFeedback" is only read for "failed" and "direct_fix" regions: there it must explain the problem in detail. For "passed" regions keep it empty or a few words.
+
+IMPORTANT: Every result MUST include both a "directFix" object and an "escalation" object. They are
+never omitted. When a field does not apply, send its empty value rather than leaving it out —
+empty string for text fields, false for flags, 0 for numbers.
+  - "directFix" always carries: correctedText, suggestedFontSize
+  - "escalation" always carries: ocrBad, correctedSourceText, needsReOcr, needsManualIntervention,
+    orderBad, suggestedReadingOrderIndex
+The ocrBad / needsReOcr / needsManualIntervention / orderBad flags described above live inside
+"escalation". Describing a problem only in "qaFeedback" prose has no effect — the flags are what
+route the fix. In particular, if the OCR text is unreadable, set escalation.needsReOcr to true;
+asking for a re-OCR in prose alone will instead re-run the translation over the same bad text.
+
+Region Metadata:
+{json.dumps(regions_metadata, ensure_ascii=False, indent=2)}
+{only_clause}
+You MUST return a JSON object containing a "results" key with an array of objects conforming to the requested schema. No other text."""
+
+
 def _process_qa_hybrid(job_data):
     image_id = job_data.get("imageId")
     page_id = job_data.get("pageId")
@@ -677,107 +963,49 @@ def _process_qa_hybrid(job_data):
 
     logger.debug(f"[QA] LLM QA input metadata (regions_metadata) for Hybrid pass:\n{log_payload(regions_metadata)}")
 
-    prompt = f"""You are an expert bilingual Japanese-to-English manga translator and QA reviewer.
-Your job is to evaluate translation quality and conversation flow based on text-only metadata.
-
-For each region in the provided metadata, evaluate and check if:
-1. The English translation is accurate, natural, and contextually appropriate compared to the original Japanese OCR text.
-2. The conversation flow between dialogue regions feels coherent.
-3. The original Japanese OCR transcription was bad/inaccurate:
-   - If you can deduce the correct text, flag with ocrBad=true and provide correctedSourceText.
-   - If the OCR text is garbage (like misread sound effects) and you CANNOT deduce it, flag needsReOcr=true.
-   - If the region is completely unfixable or obscured, flag needsManualIntervention=true.
-4. The reading order/bubble sequence is incorrect (flag with orderBad=true and provide suggestedReadingOrderIndex).
-
-Status categories:
-- "passed": No correction needed. Leave "qaFeedback" empty, or a few words at most.
-- "direct_fix": If you have a better translation, output it directly. You must supply "directFix" object with correctedText. You MUST also provide detailed reasoning in "qaFeedback".
-{REJECT_SFX_RULE}
-- "failed": Translation error requiring a translation re-run. Specify "qaFeedback" with detailed correction notes/feedback to guide the re-translation. Your output must be strictly better. Do not send back the exact same text if flagging an error.
-
-IMPORTANT: "qaFeedback" is only read for "failed" and "direct_fix" regions: there it must explain the problem in detail. For "passed" regions keep it empty or a few words.
-
-IMPORTANT: Every result MUST include both a "directFix" object and an "escalation" object. They are
-never omitted. When a field does not apply, send its empty value rather than leaving it out —
-empty string for text fields, false for flags, 0 for numbers.
-  - "directFix" always carries: correctedText, suggestedFontSize
-  - "escalation" always carries: ocrBad, correctedSourceText, needsReOcr, needsManualIntervention,
-    orderBad, suggestedReadingOrderIndex
-The ocrBad / needsReOcr / needsManualIntervention / orderBad flags described above live inside
-"escalation". Describing a problem only in "qaFeedback" prose has no effect — the flags are what
-route the fix. In particular, if the OCR text is unreadable, set escalation.needsReOcr to true;
-asking for a re-OCR in prose alone will instead re-run the translation over the same bad text.
-
-Region Metadata:
-{json.dumps(regions_metadata, ensure_ascii=False, indent=2)}
-
-You MUST return a JSON object containing a "results" key with an array of objects conforming to the requested schema. No other text."""
-
     provider = (job_data.get("qaProvider") or QA_CONFIG.provider) if regions_metadata else ""
     api_key = QA_CONFIG.resolve_key(provider) if provider else None
     routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
+    text_regions_by_id = {str(r["id"]): r for r in qa_regions}
+    target_ids = [str(r["id"]) for r in qa_regions]
 
-    qa_response = None
+    def ask_text(model, missing, _uncertain, outcome):
+        """One text rung, asked only about the regions no earlier rung judged (refusal plan §6)."""
+        prompt = _hybrid_text_prompt(regions_metadata, None if len(missing) == len(target_ids) else missing)
+        if model is LOCAL:
+            try:
+                reply = try_local_ai(prompt, json.dumps(regions_metadata), QA_JSON_SCHEMA)
+            except Exception as e:
+                logger.error(f"[QA] LLM QA via Local LLM failed: {e}")
+                reply = None
+        else:
+            user_model = model or job_data.get("qaLlmModel") or QA_CONFIG.llm_model
+            # AUDIT-Q3: dropped a `cache_key` that was built, logged with a hardcoded (hit=False)
+            # and then thrown away. There is no QA cache, so the line reported a 0% hit rate.
+            reply = _qa_cloud_llm(provider, api_key, user_model, prompt, routing_strategy, outcome=outcome)
+        reply = _usable_reply(provider, model, reply, stage="qa_llm", outcome=outcome)
+        parsed = _parse_qa_response(reply)
+        if parsed is None:
+            if reply:
+                outcome["unparseable"] = True
+            return {}, {}
+        targets = [text_regions_by_id[rid] for rid in missing]
+        answers = _unique_by_region([r for r in parsed[0] if isinstance(r, dict)])
+        return {v["regionId"]: v for v in _sanitize_qa_results(answers, targets, label="LLM")}, {}
 
-    def attempt_llm(prov, model_override=None):
-        user_model = model_override or job_data.get("qaLlmModel") or QA_CONFIG.llm_model
-        # AUDIT-Q3: dropped a `cache_key` that was built, logged with a hardcoded (hit=False) and
-        # then thrown away. There is no QA cache, so the line reported a 0% hit rate on nothing.
-        return _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy)
-
-    # Try preferred provider/models
-    if provider:
-        user_model = job_data.get("qaLlmModel") or QA_CONFIG.llm_model
-        qa_response = attempt_llm(provider, user_model)
-
-        if not qa_response:
-            use_fallback_models = job_data.get("useFallbackModels", True)
-            if use_fallback_models:
-                # Fallback to global default model
-                global_model = QA_CONFIG.llm_model
-                global_provider = QA_CONFIG.provider
-                if global_provider == provider and global_model and global_model != user_model:
-                    logger.warning(f"[QA] Falling back to global default model '{global_model}'...")
-                    qa_response = attempt_llm(provider, global_model)
-                else:
-                    logger.warning("[QA] No fallback applied (global provider different or model identical).")
-
-    local_llm_model = os.environ.get("LOCAL_LLM_MODEL", "").strip()
-    disable_local = os.environ.get("DISABLE_LOCAL_LLM", "").strip().lower() in (
-        "true",
-        "1",
-        "yes",
-    )
-    is_explicit_local = provider in ("ollama", "lmstudio")
-
-    if not qa_response and regions_metadata and local_llm_model and (is_explicit_local or not disable_local):
-        try:
-            qa_response = try_local_ai(prompt, json.dumps(regions_metadata), QA_JSON_SCHEMA)
-        except Exception as e:
-            logger.error(f"[QA] LLM QA via Local LLM failed: {e}")
-
-    results = []
-    if qa_response:
-        try:
-            cleaned = qa_response.strip()
-            if cleaned.startswith("```"):
-                lines = cleaned.splitlines()
-                if lines[0].startswith("```"):
-                    lines = lines[1:]
-                if lines and lines[-1].startswith("```"):
-                    lines = lines[:-1]
-                cleaned = "\n".join(lines).strip()
-            parsed = json.loads(cleaned)
-            results = parsed.get("results") or []
-        except Exception as e:
-            logger.error(f"[QA] Failed to parse LLM response: {e}. Raw response: {log_payload(qa_response)}")
-    llm_integrity = _qa_response_integrity(results, qa_regions)
-    results = _sanitize_qa_results(results, qa_regions, label="LLM")
-    if not llm_integrity["complete"]:
-        # OQ-02: a partial first pass is untrustworthy as a whole, so none of its fixes are applied.
-        # The VLM pass still judges the page as it stands, under the same accounting rules.
+    # The configured model, then the deployment's same-provider fallbacks, then a permitted local
+    # text model. A later rung keeps every valid verdict an earlier one gave and is asked only about
+    # the rest; it never stands in for the vision review below.
+    text_chain: list[str | None] = list(_qa_llm_model_chain(job_data, provider)) if provider else []
+    if regions_metadata and _local_model_permitted(provider, "LOCAL_LLM_MODEL"):
+        text_chain.append(LOCAL)
+    text_judged, _, text_record = fill_coverage("text", text_chain, ask_text, target_ids)
+    results = [text_judged[rid] for rid in target_ids if rid in text_judged]
+    if not text_record.complete:
+        # OQ-02: a text pass that did not cover the page is not trusted as a whole, so none of its
+        # fixes are applied. The VLM pass still judges the page as it stands.
         logger.warning(
-            f"[QA] Hybrid LLM pass incomplete ({len(llm_integrity['errors'])} problem(s)); "
+            f"[QA] Hybrid text pass incomplete ({text_record.missing} region(s) without a verdict); "
             "applying none of its fixes before the VLM pass."
         )
         results = []
@@ -872,70 +1100,64 @@ You MUST return a JSON object containing a "results" key with an array of object
         logger.error(f"[QA] Error combining images: {e}")
         raise
 
-    # The VLM sees the complete page and every successful translation-layer element. It decides
+    # The VLM sees every successful translation-layer element -- the complete page by default,
+    # or one crop pair per region when QA_VLM_TILED is on. It decides
     # which candidate SFX/gibberish must be hidden after visual inspection, and -- as in VLM mode --
     # what each uncertain region (`cleanup_review`: cleanup found no glyphs) really is. Without
     # those verdicts the backend keeps such a region's text hidden for good.
     uncertain_regions = [r for r in ocr_regions if r.get("qaStatus") == "cleanup_review"]
     uuid_by_label = _region_labels(ocr_regions)
     label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
-    prompt_vlm = _vlm_qa_prompt(qa_regions, uncertain_regions, label_by_uuid)
 
-    vlm_api_key = QA_CONFIG.resolve_key(provider)
-    routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
-    qa_response_vlm = None
+    # Optionally judge a sheet of per-region crop pairs rather than the two whole pages.
+    combined_base64, tiled_sheet_sent, skipped = _maybe_tile(
+        img1,
+        img2,
+        qa_regions,
+        uncertain_regions,
+        label_by_uuid,
+        combined_base64,
+        crops=bool(job_data.get("qaVisionCrops")),
+        skip_uncroppable=bool(job_data.get("qaSkipUncroppable")),
+    )
+    qa_regions, uncertain_regions = _without_skipped(qa_regions, uncertain_regions, skipped)
+    # Vision review: its own chain (the series model, "Vision QA models to try next", the global
+    # default), then a permitted local vision model. Every eligible displayed translation is judged,
+    # not just the text pass's failures, and a text verdict never stands in for a vision one.
+    ask_vision = _vision_asker(
+        provider=provider,
+        api_key=QA_CONFIG.resolve_key(provider),
+        routing_strategy=routing_strategy,
+        image_base64=combined_base64,
+        tiled=tiled_sheet_sent,
+        qa_regions=qa_regions,
+        uncertain_regions=uncertain_regions,
+        uuid_by_label=uuid_by_label,
+    )
+    vision_chain: list[str | None] = list(_qa_vlm_model_chain(job_data, provider)) if provider else []
+    if _local_model_permitted(provider, "LOCAL_VLM_MODEL"):
+        vision_chain.append(LOCAL)
+    if combined_base64 is None:
+        # Every region skipped leaves nothing to send: no model is asked about an empty request.
+        vision_chain = []
+    judged, checked, vision_record = fill_coverage(
+        "vision",
+        vision_chain,
+        ask_vision,
+        [str(r["id"]) for r in qa_regions],
+        [str(r["id"]) for r in uncertain_regions],
+    )
+    results_vlm = [judged[str(r["id"])] for r in qa_regions if str(r["id"]) in judged]
+    uncertain_checks = [checked[str(r["id"])] for r in uncertain_regions if str(r["id"]) in checked]
 
-    def attempt_vlm(prov, model_override=None):
-        user_model = model_override or job_data.get("qaVlmModel") or QA_CONFIG.vlm_model
-        # AUDIT-Q3: see attempt_llm — same phantom cache key, same hardcoded (hit=False).
-        return _ask_vlm_with_deadline(
-            user_model,
-            _qa_cloud_vlm,
-            prov,
-            vlm_api_key,
-            user_model,
-            prompt_vlm,
-            combined_base64,
-            routing_strategy,
-            QA_VLM_JSON_SCHEMA,
-        )
-
-    if provider:
-        user_model = job_data.get("qaVlmModel") or QA_CONFIG.vlm_model
-        qa_response_vlm = attempt_vlm(provider, user_model)
-
-        if not qa_response_vlm:
-            use_fallback_models = job_data.get("useFallbackModels", True)
-            if use_fallback_models:
-                global_model = QA_CONFIG.vlm_model
-                global_provider = QA_CONFIG.provider
-                if global_provider == provider and global_model and global_model != user_model:
-                    logger.warning(f"[QA] Falling back to global default VLM model '{global_model}'...")
-                    qa_response_vlm = attempt_vlm(provider, global_model)
-                else:
-                    logger.warning("[QA] No fallback applied (global provider different or model identical).")
-
-    local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
-
-    if not qa_response_vlm and local_vlm_model and (is_explicit_local or not disable_local):
-        # Local calls run without the deadline: see ask() in _process_qa_vlm.
-        qa_response_vlm = try_local_vlm_vision(local_vlm_model, prompt_vlm, combined_base64, QA_VLM_JSON_SCHEMA)
-
-    results_vlm = []
-    uncertain_checks = []
-    parsed_vlm = _parse_qa_response(qa_response_vlm)
-    if parsed_vlm is not None:
-        raw_results, raw_checks = parsed_vlm
-        results_vlm = _normalize_qa_items(raw_results, uuid_by_label)
-        uncertain_ids = {str(r["id"]) for r in uncertain_regions}
-        uncertain_checks = [
-            check
-            for check in _unique_by_region(_normalize_qa_items(raw_checks, uuid_by_label))
-            if check.get("regionId") in uncertain_ids and check.get("kind") in UNCERTAIN_KINDS
-        ]
-
-    accounting = _qa_accounting(job_data, results_vlm, qa_regions, render_result=render_result)
-    results_vlm = _sanitize_qa_results(results_vlm, qa_regions, label="VLM")
+    accounting = _qa_accounting(
+        job_data,
+        results_vlm,
+        qa_regions,
+        render_result=render_result,
+        skipped=skipped,
+        stages=[text_record.as_dict(), vision_record.as_dict()],
+    )
 
     if not results_vlm:
         # Deliberately not auto-passing. Fabricating a pass for every region is what made a failed
@@ -957,6 +1179,11 @@ You MUST return a JSON object containing a "results" key with an array of object
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]
@@ -972,6 +1199,7 @@ You MUST return a JSON object containing a "results" key with an array of object
     try:
         res = requests.post(f"{CALLBACK_URL}/qa", json=callback_payload, headers=backend_headers(), timeout=(5, 30))
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.debug(f"[QA] Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"[QA] Failed to post QA callback to backend: {e}")
@@ -1037,6 +1265,11 @@ def _auto_pass_all(job_data):
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]
@@ -1052,6 +1285,7 @@ def _auto_pass_all(job_data):
     try:
         res = requests.post(f"{CALLBACK_URL}/qa", json=callback_payload, headers=backend_headers(), timeout=(5, 30))
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.debug(f"[QA] Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"[QA] Failed to post QA callback to backend: {e}")
@@ -1219,6 +1453,11 @@ You MUST return a JSON object containing a "results" key with an array of object
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]
@@ -1234,14 +1473,292 @@ You MUST return a JSON object containing a "results" key with an array of object
     try:
         res = requests.post(f"{CALLBACK_URL}/qa", json=callback_payload, headers=backend_headers(), timeout=(5, 30))
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.debug(f"[QA] Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"[QA] Failed to post QA callback to backend: {e}")
         raise
 
 
-def _vlm_qa_prompt(targets, uncertain, label_by_uuid):
-    """The vision-QA prompt for translated ``targets`` and cleanup-``uncertain`` regions."""
+def _page_shown(original, regions, margin):
+    """The share of the original page the crops cover, counted once per pixel.
+
+    Overlapping boxes must not inflate this, so it rasterises the union into a mask rather than
+    summing areas. Near 100% means the sheet is the page with its gutters cut out, and carries
+    very nearly as much of the artwork as the composite does.
+    """
+    mask = Image.new("L", original.size, 0)
+    draw = ImageDraw.Draw(mask)
+    for region in regions:
+        try:
+            x = int(region["bboxX"])
+            y = int(region["bboxY"])
+            w = int(region["bboxW"])
+            h = int(region["bboxH"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        draw.rectangle(
+            [
+                max(0, x - margin),
+                max(0, y - margin),
+                min(original.width, x + w + margin),
+                min(original.height, y + h + margin),
+            ],
+            fill=255,
+        )
+    total = original.width * original.height
+    return (mask.histogram()[255] / total) if total else 0.0
+
+
+def _without_skipped(qa_regions, uncertain_regions, skipped):
+    """Both region lists without the regions left out of vision QA.
+
+    Everything downstream -- the prompt, each model rung, the integrity report, the verdict list
+    and ``qaTargetIds`` -- has to use these filtered lists. One that kept the full list would report
+    the skipped regions as missing verdicts, and the backend would reject the whole page.
+    """
+    if not skipped:
+        return qa_regions, uncertain_regions
+    gone = {entry["regionId"] for entry in skipped}
+    return (
+        [region for region in qa_regions if str(region.get("id")) not in gone],
+        [region for region in uncertain_regions if str(region.get("id")) not in gone],
+    )
+
+
+def _asked_about(qa_regions, uncertain_regions):
+    """Every region the vision prompt will ask about, in order, deduplicated by id.
+
+    The two lists are disjoint by construction -- ``_translation_qa_regions`` drops
+    ``cleanup_review`` and the uncertain list is exactly those -- so a sheet built from the
+    translation targets alone shows none of the uncertain boxes. The prompt would still ask the
+    model to classify each of them from artwork it was never sent, and an uncertain verdict
+    decides whether that region's text stays hidden for good. Deduplicated anyway, so this does
+    not depend on them staying disjoint.
+    """
+    seen = set()
+    merged = []
+    for region in list(qa_regions) + list(uncertain_regions):
+        key = str(region.get("id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(region)
+    return merged
+
+
+def _maybe_tile(
+    original,
+    rendered,
+    qa_regions,
+    uncertain_regions,
+    label_by_uuid,
+    page_base64,
+    *,
+    crops=False,
+    skip_uncroppable=False,
+):
+    """Swap the page composite for a tile sheet when the job's `qaVisionCrops` setting is on.
+
+    Returns ``(base64, tiled, skipped)``. Both vision paths call this instead of building the sheet
+    themselves: the two had the same twenty lines, and the one thing the sheet must get right --
+    that a row's label is the number the verdicts will come back under -- is a map that reads
+    the same in either direction and silently labels every row ``?`` when passed the wrong one.
+
+    The sheet must carry a row for *every* region the prompt asks about. A region the prompt
+    names but the sheet omits is one the model answers about blind, and both kinds of answer are
+    writes: a translation verdict rewrites or escalates the text, an uncertain verdict decides
+    whether it stays hidden. So when a region cannot be cropped (see ``_crop_box``) there are two
+    honest choices, and the job's `qaSkipUncroppable` setting picks one:
+
+    * off (the default): send the whole page instead, as before;
+    * on: leave that region out of the request altogether. ``skipped`` lists each such region as
+      ``{"regionId", "reason"}``; the caller drops them from its targets and reports them, and the
+      backend flags each for a person instead of treating it as a gap. When nothing can be
+      cropped, ``base64`` is None: there is nothing to send.
+    """
+    if not crops:
+        return page_base64, False, []
+    regions = _asked_about(qa_regions, uncertain_regions)
+    dropped = _uncroppable(original, regions, label_by_uuid, QA_VLM_TILE_MARGIN)
+    if dropped and not skip_uncroppable:
+        logger.warning(
+            f"[QA] Vision crops are on but {len(dropped)} of {len(regions)} region(s) cannot be "
+            f"cropped ({'; '.join(reason for _, reason in dropped[:3])}); sending the page."
+        )
+        return page_base64, False, []
+    skipped = [{"regionId": region_id, "reason": reason} for region_id, reason in dropped]
+    skipped_ids = {region_id for region_id, _ in dropped}
+    keep = [region for region in regions if str(region.get("id")) not in skipped_ids]
+    if skipped:
+        logger.warning(
+            f"[QA] Leaving {len(skipped)} region(s) out of vision QA, flagged for review: "
+            f"{'; '.join(reason for _, reason in dropped[:3])}"
+        )
+    if not keep:
+        return None, False, skipped
+    sheet, tiled_labels = _tile_sheet(original, rendered, keep, label_by_uuid, QA_VLM_TILE_MARGIN)
+    if sheet is None or len(tiled_labels) != len(keep):
+        # _uncroppable and _tile_sheet share _crop_box, so this cannot happen; if it ever does,
+        # the page is the safe answer, not a sheet that misses a region it asks about.
+        logger.warning("[QA] The crop sheet does not match the regions asked about; sending the page.")
+        return page_base64, False, []
+    # Logged, not enforced. The sheet's point is to put less of the page in frame, and how much
+    # less is what the comparison has to measure -- a threshold picked here would be a guess
+    # wearing the clothes of a measurement. `page_shown` is the share of the original page the
+    # crops cover, counted once per pixel so overlapping boxes do not inflate it; near 100% means
+    # the sheet is the page with the gutters cut out and is unlikely to be declined any less often.
+    logger.info(
+        f"[QA] Vision QA on a tile sheet: {len(tiled_labels)} region(s), "
+        f"{sheet.width}x{sheet.height} ({sheet.width * sheet.height / 1e6:.2f} MP) instead of the "
+        f"{original.width + rendered.width}x{max(original.height, rendered.height)} "
+        f"({(original.width + rendered.width) * max(original.height, rendered.height) / 1e6:.2f} MP) "
+        f"page composite; page_shown={_page_shown(original, keep, QA_VLM_TILE_MARGIN):.0%}"
+    )
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), True, skipped
+
+
+def _crop_box(region, original, label_by_uuid, margin):
+    """``(box, label)`` for a region the sheet can show, or ``(None, reason)`` for one it cannot.
+
+    The four ways a region cannot be cropped, in plain words for the review note: its box is
+    missing or not a number; its box has no area; its box lies entirely outside the page
+    (coordinates from a differently sized image, say); or it has no number to answer under.
+    """
+    try:
+        x = int(region["bboxX"])
+        y = int(region["bboxY"])
+        w = int(region["bboxW"])
+        h = int(region["bboxH"])
+    except (KeyError, TypeError, ValueError):
+        return None, "its box is missing or not a number"
+    if w <= 0 or h <= 0:
+        return None, "its box has no area"
+    box = (
+        max(0, x - margin),
+        max(0, y - margin),
+        min(original.width, x + w + margin),
+        min(original.height, y + h + margin),
+    )
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None, "its box lies outside the page"
+    label = label_by_uuid.get(str(region.get("id")))
+    if label is None:
+        return None, "it has no region number to answer under"
+    return (box, str(label)), None
+
+
+def _uncroppable(original, regions, label_by_uuid, margin):
+    """``[(region_id, reason)]`` for every region the crop sheet cannot show."""
+    dropped = []
+    for region in regions:
+        cropped, reason = _crop_box(region, original, label_by_uuid, margin)
+        if cropped is None:
+            dropped.append((str(region.get("id")), reason))
+    return dropped
+
+
+def _tile_sheet(original, rendered, regions, label_by_uuid, margin):
+    """One image of per-region crop pairs, instead of two whole pages side by side.
+
+    Each row is a region: its box from the original page beside the same box from the render, with
+    ``margin`` pixels of surrounding artwork so a collision with neighbouring linework is still
+    visible. Rows are labelled with the number the Reader shows, which is what the prompt and the
+    verdicts use, so the model never has to be told where a region is -- it is looking at it.
+
+    ``label_by_uuid`` maps region uuid to that number. A region it cannot label is dropped: an
+    unlabelled row is one whose verdict could not be matched back to a region, which is worse
+    than not sending it. Hand this the reverse map and every row drops, so the caller falls back
+    to the page and says so, instead of asking for verdicts on anonymous crops.
+
+    Rows pack into columns, each column bounded by the original page's height. A single column
+    was measured at 670x6385 for a 30-region page -- as many pixels as the composite it replaces,
+    and with a long edge four times the page's own. Providers cap the long edge (around 1568 px),
+    so that strip came back downscaled to the point where an 11 px label was under 3 px tall and
+    the model could not read the numbers its verdicts had to cite. Columns keep the long edge near
+    the page's, which is the size the composite already ships at today.
+
+    Returns ``(image, labels_in_order)`` or ``(None, [])`` when no region has a usable, labelled
+    box.
+    """
+    gap = 8
+    # Label gutter and glyph size scale together, so the numbers survive a provider's downscale.
+    label_px = 28
+    label_width = 52
+    divider_shade = (160, 160, 160)
+
+    cells = []
+    for region in regions:
+        cropped, _reason = _crop_box(region, original, label_by_uuid, margin)
+        if cropped is None:
+            continue
+        box, label = cropped
+        left = original.crop(box)
+        # The render is the same page at the same size, so the same box is the same region. When a
+        # renderer has produced a different canvas, fall back to a blank of the right shape rather
+        # than cropping somewhere arbitrary and inviting a verdict about the wrong bubble.
+        right = rendered.crop(box) if rendered.size == original.size else Image.new("RGB", left.size, (255, 255, 255))
+        cells.append((str(label), left, right))
+
+    if not cells:
+        return None, []
+
+    # Pack top-to-bottom into columns no taller than the page, so the sheet's long edge stays in
+    # the range the composite already uses. One cell taller than the page still gets its own
+    # column rather than being dropped.
+    column_limit = max(original.height, max(max(c[1].height, c[2].height) + gap for c in cells))
+    columns = [[]]
+    used = gap
+    for cell in cells:
+        row_height = max(cell[1].height, cell[2].height) + gap
+        if columns[-1] and used + row_height > column_limit:
+            columns.append([])
+            used = gap
+        columns[-1].append(cell)
+        used += row_height
+
+    column_widths = [label_width + max(c[1].width + gap + c[2].width for c in col) + gap for col in columns]
+    column_heights = [sum(max(c[1].height, c[2].height) + gap for c in col) + gap for col in columns]
+    sheet = Image.new("RGB", (sum(column_widths), max(column_heights)), (235, 235, 235))
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.load_default(size=label_px)
+    except TypeError:  # pragma: no cover - Pillow older than 10.1
+        font = ImageFont.load_default()
+
+    labels = []
+    left_edge = 0
+    for col, col_width in zip(columns, column_widths, strict=True):
+        offset = gap
+        for label, left, right in col:
+            row_height = max(left.height, right.height)
+            sheet.paste(left, (left_edge + label_width, offset))
+            sheet.paste(right, (left_edge + label_width + left.width + gap, offset))
+            draw.text((left_edge + 6, offset + 4), label, fill=(0, 0, 0), font=font)
+            # A hairline between the pair, so a wide crop is not read as one picture.
+            divider = left_edge + label_width + left.width + gap // 2
+            draw.line([(divider, offset), (divider, offset + row_height)], fill=divider_shade)
+            labels.append(label)
+            offset += row_height + gap
+        left_edge += col_width
+        if left_edge < sheet.width:
+            # And one between columns, so a column break is not read as a row.
+            draw.line([(left_edge - 1, 0), (left_edge - 1, sheet.height)], fill=divider_shade)
+    return sheet, labels
+
+
+def _vlm_qa_prompt(targets, uncertain, label_by_uuid, tiled=False):
+    """The vision-QA prompt for translated ``targets`` and cleanup-``uncertain`` regions.
+
+    ``tiled`` says which picture was sent, because the prompt tells the model where to look.
+    Describing two whole pages while sending a sheet of crops is worse than either on its own:
+    the model is told to check a layout it cannot see and to find regions by coordinates that
+    no longer mean anything.
+    """
     regions_metadata = [
         {
             "regionId": label_by_uuid[str(r["id"])],
@@ -1275,7 +1792,7 @@ def _vlm_qa_prompt(targets, uncertain, label_by_uuid):
         uncertain_section = f"""
 
 UNCERTAIN REGIONS. OCR reported text at these boxes, but the text detector found no lettering
-inside them. Look at each box on the ORIGINAL page (left) and classify what is really there:
+inside them. Look at each box on the original artwork and classify what is really there:
 - "dialogue": lettering meant for the reader -- speech, thoughts, narration, captions.
 - "sfx": a sound effect or drawn onomatopoeia -- it stays as the artist drew it.
 - "background_text": text that is part of the scenery -- signs, book spines, posters, labels,
@@ -1287,7 +1804,18 @@ Give one entry per uncertain region in "uncertainChecks", with a one-sentence "r
 Uncertain regions:
 {json.dumps(uncertain_metadata, ensure_ascii=False, indent=2)}"""
 
-    return f"""You are an expert Japanese-to-English manga translator and typesetting reviewer. Given the original Japanese manga page (left) and the English typeset page (right), verify: (1) OCR accuracy by comparing visible Japanese text against transcription, (2) Translation quality and natural English, (3) Typesetting quality — text fitting, overflow, readability.
+    layout = (
+        "Given a sheet of regions, one per row: each row is labelled with its region id and shows "
+        "that region's artwork from the original Japanese page on the left and the same region "
+        "from the English typeset page on the right, separated by a thin grey line. Each crop "
+        "carries a margin of surrounding artwork so you can see collisions with nearby linework. "
+        "You are seeing region crops, not the whole page, so judge each region on its own and do "
+        "not comment on page-level composition or on anything outside these crops. The sheet may "
+        "show rows you are not asked about; answer only for the regions listed below."
+        if tiled
+        else "Given the original Japanese manga page (left) and the English typeset page (right),"
+    )
+    return f"""You are an expert Japanese-to-English manga translator and typesetting reviewer. {layout} verify: (1) OCR accuracy by comparing visible Japanese text against transcription, (2) Translation quality and natural English, (3) Typesetting quality — text fitting, overflow, readability.
 
 Each region is identified by its number ("regionId"). Copy that number exactly; do not invent,
 renumber or skip regions.
@@ -1334,6 +1862,69 @@ Return ONLY a JSON object of exactly this shape, using exactly these key names:
  "uncertainChecks": [{{"regionId": "<region number>", "kind": "not_text", "reason": "..."}}]}}
 One "results" entry per region in Region Metadata and one "uncertainChecks" entry per uncertain
 region (an empty list when there are none). No other text."""
+
+
+def _vision_asker(
+    *, provider, api_key, routing_strategy, image_base64, tiled, qa_regions, uncertain_regions, uuid_by_label
+):
+    """The vision rung for :func:`fill_coverage`: one model, asked only about what is missing.
+
+    ``None`` as the model is the configured local vision model, which runs without the deadline
+    (see :func:`_ask_vlm_with_deadline`). Only valid verdicts about the asked regions come back.
+    """
+    label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
+    regions_by_id = {str(r["id"]): r for r in qa_regions}
+    uncertain_by_id = {str(r["id"]): r for r in uncertain_regions}
+
+    def ask(model, missing, missing_uncertain, outcome):
+        targets = [regions_by_id[rid] for rid in missing]
+        uncertain = [uncertain_by_id[rid] for rid in missing_uncertain]
+        prompt = _vlm_qa_prompt(targets, uncertain, label_by_uuid, tiled=tiled)
+        if model is None:
+            local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
+            if not local_vlm_model:
+                outcome["no_model"] = True
+                return {}, {}
+            reply = try_local_vlm_vision(local_vlm_model, prompt, image_base64, QA_VLM_JSON_SCHEMA)
+        else:
+            # The deadline belongs to the model really called: with no model set that is the
+            # provider's default, which _qa_cloud_vlm only resolves inside the call.
+            reply = _ask_vlm_with_deadline(
+                model or _qa_default_model(provider, "qaVLM") or model,
+                functools.partial(_qa_cloud_vlm, outcome=outcome),
+                provider,
+                api_key,
+                model,
+                prompt,
+                image_base64,
+                routing_strategy,
+                QA_VLM_JSON_SCHEMA,
+                outcome=outcome,
+                provider=provider,
+            )
+        if logger.isEnabledFor(logging.DEBUG) and reply:
+            logger.debug(f"[QA] Raw VLM Response ({model}): {reply}")
+        reply = _usable_reply(provider, model, reply, stage="qa_vlm", outcome=outcome)
+        parsed = _parse_qa_response(reply)
+        if parsed is None:
+            if reply:
+                outcome["unparseable"] = True
+            return {}, {}
+        raw_results, raw_checks = parsed
+        answers = _unique_by_region(_normalize_qa_items(raw_results, uuid_by_label))
+        verdicts = {
+            v["regionId"]: v
+            for v in _sanitize_qa_results(answers, targets, label=f"VLM {model if model is not None else 'local'}")
+        }
+        asked_uncertain = set(missing_uncertain)
+        checks = {
+            c["regionId"]: {**c, "model": model if model is not None else "local"}
+            for c in _unique_by_region(_normalize_qa_items(raw_checks, uuid_by_label))
+            if c.get("regionId") in asked_uncertain and c.get("kind") in UNCERTAIN_KINDS
+        }
+        return verdicts, checks
+
+    return ask
 
 
 def _process_qa_vlm(job_data):
@@ -1415,74 +2006,53 @@ def _process_qa_vlm(job_data):
     uuid_by_label = _region_labels(ocr_regions)
     label_by_uuid = {uuid: label for label, uuid in uuid_by_label.items()}
 
+    # Optionally judge a sheet of per-region crop pairs rather than the two whole pages.
+    combined_base64, tiled_sheet_sent, skipped = _maybe_tile(
+        img1,
+        img2,
+        qa_regions,
+        uncertain_regions,
+        label_by_uuid,
+        combined_base64,
+        crops=bool(job_data.get("qaVisionCrops")),
+        skip_uncroppable=bool(job_data.get("qaSkipUncroppable")),
+    )
+    qa_regions, uncertain_regions = _without_skipped(qa_regions, uncertain_regions, skipped)
+
     provider = job_data.get("qaProvider") or QA_CONFIG.provider
     api_key = QA_CONFIG.resolve_key(provider)
     routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
 
-    judged = {}
-    checked = {}
-    call_notes = []
-
-    def ask(model, targets, uncertain):
-        prompt = _vlm_qa_prompt(targets, uncertain, label_by_uuid)
-        if model is None:
-            local_vlm_model = os.environ.get("LOCAL_VLM_MODEL", "").strip()
-            if not local_vlm_model:
-                return None
-            # No deadline here: a local call holds the local-LLM lock, and an abandoned one
-            # would keep taking it after the chain had moved on.
-            return try_local_vlm_vision(local_vlm_model, prompt, combined_base64, QA_VLM_JSON_SCHEMA)
-        return _ask_vlm_with_deadline(
-            model,
-            _qa_cloud_vlm,
-            provider,
-            api_key,
-            model,
-            prompt,
-            combined_base64,
-            routing_strategy,
-            QA_VLM_JSON_SCHEMA,
-        )
-
+    ask = _vision_asker(
+        provider=provider,
+        api_key=api_key,
+        routing_strategy=routing_strategy,
+        image_base64=combined_base64,
+        tiled=tiled_sheet_sent,
+        qa_regions=qa_regions,
+        uncertain_regions=uncertain_regions,
+        uuid_by_label=uuid_by_label,
+    )
     local_only = provider in ("ollama", "lmstudio")
-    chain: list[str | None] = [None] if local_only else []
+    chain: list[str | None] = []
     if provider and not local_only:
         chain = list(_qa_vlm_model_chain(job_data, provider))
-    for index, model in enumerate(chain):
-        targets = [r for r in qa_regions if str(r["id"]) not in judged]
-        uncertain = [r for r in uncertain_regions if str(r["id"]) not in checked]
-        if not targets and not uncertain:
-            break
-        if index:
-            logger.warning(
-                f"[QA] Asking fallback VLM '{model}' about {len(targets)} unjudged region(s) "
-                f"and {len(uncertain)} uncertain region(s)"
-            )
-        qa_response = ask(model, targets, uncertain)
-        if logger.isEnabledFor(logging.DEBUG) and qa_response:
-            logger.debug(f"[QA] Raw VLM Response ({model}): {qa_response}")
-        parsed = _parse_qa_response(qa_response)
-        if parsed is None:
-            call_notes.append(f"{model if model is not None else 'local'}: no usable reply")
-            continue
-        raw_results, raw_checks = parsed
-        answers = _unique_by_region(_normalize_qa_items(raw_results, uuid_by_label))
-        for verdict in _sanitize_qa_results(answers, targets, label=f"VLM {model if model is not None else 'local'}"):
-            judged.setdefault(verdict["regionId"], verdict)
-        uncertain_ids = {str(r["id"]) for r in uncertain}
-        for check in _unique_by_region(_normalize_qa_items(raw_checks, uuid_by_label)):
-            if check.get("regionId") in uncertain_ids and check.get("kind") in UNCERTAIN_KINDS:
-                checked.setdefault(check["regionId"], {**check, "model": model if model is not None else "local"})
-        missing = len([r for r in targets if str(r["id"]) not in judged])
-        if missing:
-            call_notes.append(f"{model if model is not None else 'local'}: {missing} region(s) left unjudged")
+    if local_only:
+        chain.append(LOCAL)
+    if combined_base64 is None:
+        chain = []
+    judged, checked, vision_record = fill_coverage(
+        "vision",
+        chain,
+        ask,
+        [str(r["id"]) for r in qa_regions],
+        [str(r["id"]) for r in uncertain_regions],
+    )
 
     results = [judged[str(r["id"])] for r in qa_regions if str(r["id"]) in judged]
     uncertain_checks = [checked[str(r["id"])] for r in uncertain_regions if str(r["id"]) in checked]
-    if call_notes:
-        logger.info(f"[QA] VLM calls: {'; '.join(call_notes)}")
 
-    accounting = _qa_accounting(job_data, results, qa_regions)
+    accounting = _qa_accounting(job_data, results, qa_regions, skipped=skipped, stages=[vision_record.as_dict()])
 
     if not results:
         # Deliberately not auto-passing. Fabricating a pass for every region is what made a failed
@@ -1506,6 +2076,11 @@ def _process_qa_vlm(job_data):
     cost_payload = build_cost_payload(get_job_costs())
     if cost_payload:
         callback_payload["cost"] = cost_payload
+        # Counted per model so a refusal shows up as a refusal rather than as a flaky
+        # provider, and so the manual redo variants have something to measure against.
+        refusals = refusal_counts()
+        if refusals:
+            callback_payload["refusalCounts"] = refusals
         total_estimated_cost = cost_payload.get("estimated_cost")
         total_prompt_tokens = cost_payload["prompt_tokens"]
         total_completion_tokens = cost_payload["completion_tokens"]
@@ -1521,6 +2096,7 @@ def _process_qa_vlm(job_data):
     try:
         res = requests.post(f"{CALLBACK_URL}/qa", json=callback_payload, headers=backend_headers(), timeout=(5, 30))
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.debug(f"[QA] Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"[QA] Failed to post QA callback to backend: {e}")

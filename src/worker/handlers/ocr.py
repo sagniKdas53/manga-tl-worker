@@ -1646,7 +1646,9 @@ def process_ocr(job_data):
                                 for item in results_list:
                                     item_id = item.get("id", "")
                                     item_text = item.get("text", "")
-                                    item_conf = float(item.get("confidence", 0.99))
+                                    # Null from a strict host means "not given", like a missing key.
+                                    conf = item.get("confidence")
+                                    item_conf = float(conf) if conf is not None else 0.99
                                     transcriptions[item_id] = {
                                         "text": item_text,
                                         "confidence": min(max(item_conf, 0.0), 1.0),

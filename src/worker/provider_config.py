@@ -21,6 +21,9 @@ class ModelEntry:
     name: str
     free: bool = False
     pricing: dict[str, Any] | None = None
+    # Refusal plan §6: the model's reasoning capability (supportedEfforts, mandatory,
+    # supportsMaxTokens), {} for a catalogued model that does not reason, None when unknown.
+    reasoning: dict[str, Any] | None = None
 
 
 @dataclass
@@ -180,6 +183,7 @@ class ProviderConfigLoader:
                             name=m.get("name", m["id"]),
                             free=m.get("free", False),
                             pricing=m.get("pricing") if isinstance(m.get("pricing"), dict) else None,
+                            reasoning=m.get("reasoning") if isinstance(m.get("reasoning"), dict) else None,
                         )
                         for m in task_models
                     ]
@@ -229,6 +233,22 @@ class ProviderConfigLoader:
             f"Successfully loaded providers.json v{self.version} ({len(self.providers)} providers, "
             f"{sum(1 for p in self.providers.values() if p.active)} active)"
         )
+
+    def reasoning_capability(self, provider: str, model: str) -> dict[str, Any] | None:
+        """The model's reasoning capability from the catalog (see :mod:`worker.services.reasoning`).
+
+        ``None`` when the model is not catalogued for the provider. A catalogued model the refresh
+        found no reasoning metadata for is ``{}`` only once the catalog says so explicitly; older
+        catalogs carry no ``reasoning`` key at all and stay ``None`` (unknown).
+        """
+        config = self.providers.get((provider or "").lower().strip())
+        if config is None or not model:
+            return None
+        for entries in config.models.values():
+            for entry in entries or []:
+                if entry.id == model:
+                    return entry.reasoning
+        return None
 
     def get_active_providers(self) -> dict[str, ProviderConfig]:
         return {k: v for k, v in self.providers.items() if v.active}
@@ -307,6 +327,7 @@ class ProviderConfigLoader:
                                 "name": m.name,
                                 "free": m.free,
                                 **({"pricing": m.pricing} if m.pricing else {}),
+                                **({"reasoning": m.reasoning} if m.reasoning is not None else {}),
                             }
                             for m in model_list
                         ]

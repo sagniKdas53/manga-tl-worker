@@ -275,6 +275,16 @@ ENABLE_QA_AUDIT_CACHE = os.environ.get("ENABLE_QA_AUDIT_CACHE", "false").lower()
 )
 QA_AUDIT_CACHE_DIR = os.environ.get("QA_AUDIT_CACHE_DIR", "/app/data/qa_audit")
 
+
+# The refusal fields (`refusalFields`) and vision-QA crops (`qaVisionCrops`, `qaSkipUncroppable`)
+# are global settings in the Settings dialog, not environment variables: the backend puts their
+# values on each job when it is queued, so switching one needs no restart and a job in flight keeps
+# the value it was queued with. Absent from a job -- one queued by an older backend -- means off.
+
+# Pixels of artwork kept around each region's box, so the model can see whether text collides
+# with its surroundings rather than only what is inside the box.
+QA_VLM_TILE_MARGIN = int(os.environ.get("QA_VLM_TILE_MARGIN", "24"))
+
 # Callback & Auth Configs
 CALLBACK_URL = os.environ.get("BACKEND_CALLBACK_URL", "http://localhost:8080/api/internal/jobs/callback")
 INTERNAL_API_TOKEN = os.environ.get("INTERNAL_API_TOKEN", "")
