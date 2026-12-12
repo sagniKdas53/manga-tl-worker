@@ -232,3 +232,33 @@ def test_the_job_setting_decides_the_schema_sent(pipeline):
     assert cloud.call_args[0][4] is TRANSLATION_JSON_SCHEMA, "absent means off"
     process_translation({**JOB, "refusalFields": True})
     assert cloud.call_args[0][4] is TRANSLATION_REFUSAL_JSON_SCHEMA
+
+
+def _parked(*_args, outcome=None, **_kwargs):
+    """A provider whose key was already parked: the request is never sent."""
+    from worker.services.call_outcome import OPERATIONAL, CallOutcome
+
+    if outcome is not None:
+        outcome["call"] = CallOutcome(OPERATIONAL, cause="auth_parked", model="m1", dispatched=False)
+    return None
+
+
+def test_a_page_that_could_only_reach_a_parked_provider_is_deferred(pipeline):
+    """Refusal plan §5: no request went out, so the job waits the park out on the same attempt."""
+    import time
+
+    from worker.services import llm_client
+    from worker.services.llm_client import ProviderParked
+
+    cloud, post = pipeline
+    cloud.side_effect = _parked
+    llm_client.PROVIDER_AUTH_FAILURES["openrouter"] = time.time() + 200
+    try:
+        with pytest.raises(ProviderParked) as parked:
+            process_translation(
+                {"imageId": "image-uuid-1", "jobId": "job-1", "tlProvider": "openrouter", "tlModel": "m1"}
+            )
+    finally:
+        llm_client.PROVIDER_AUTH_FAILURES.pop("openrouter", None)
+    assert 150 < parked.value.retry_after <= 200
+    assert not post.called, "nothing was answered, so there is nothing to report yet"

@@ -1,8 +1,10 @@
 import contextvars
 import logging
+import math
 import re
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import requests
@@ -32,6 +34,8 @@ from worker.handlers import (
     process_translation,
 )
 from worker.job_attempt import AttemptExpired, bind_attempt, current_attempt
+from worker.services.job_outcome import begin_job, end_job, settled_by_callback
+from worker.services.llm_client import ProviderParked
 from worker.services.refusal import reset_refusal_counts
 from worker.utils.rate_limit import reset_job_costs
 
@@ -78,13 +82,33 @@ class StatusUpdateFailed(Exception):
     """A job-status PATCH that failed in a way another attempt could fix."""
 
 
+@dataclass(frozen=True)
+class StatusReply:
+    """What the backend made of a job-status PATCH.
+
+    ``terminal`` is the stored outcome (COMPLETED, FAILED, NEEDS_REVIEW) when the backend says the
+    job had already finished and the PATCH changed nothing: a result callback settled it first.
+    """
+
+    accepted: bool
+    terminal: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.accepted
+
+
+# Bounds the backend applies to a deferral (refusal plan §5); asking outside them is refused.
+MIN_DEFERRAL_SECONDS = 1
+MAX_DEFERRAL_SECONDS = 900
+
+
 @retry(
     stop=stop_after_attempt(4),
     wait=wait_exponential(multiplier=1, min=1, max=8),
     retry=retry_if_exception_type(StatusUpdateFailed),
     reraise=True,
 )
-def _patch_job_status(url, payload):
+def _patch_job_status(url, payload) -> StatusReply:
     """PATCH the job status, retrying anything that looks transient.
 
     AUDIT-P6: this used to be a single unguarded call whose exception was printed and dropped.
@@ -105,19 +129,32 @@ def _patch_job_status(url, payload):
         # The row is gone: deleted or cancelled while the job ran. Nothing to update, and no
         # number of retries will bring it back.
         logger.info("[RQ Worker] Job status PATCH returned 404 — job no longer exists.")
-        return False
+        return StatusReply(False)
     if res.status_code >= 500 or res.status_code in (408, 429):
         raise StatusUpdateFailed(f"backend returned {res.status_code}")
     if res.status_code >= 400:
         # A rejected payload does not heal on retry; say so once rather than spending the budget.
         logger.error(f"[RQ Worker] Job status PATCH rejected with {res.status_code}: {res.text}")
-        return False
-    return 200 <= res.status_code < 300
+        return StatusReply(False)
+    if not 200 <= res.status_code < 300:
+        return StatusReply(False)
+    try:
+        body = res.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get("terminal") is True:
+        return StatusReply(True, terminal=str(body.get("status") or ""))
+    return StatusReply(True)
 
 
-def update_job_status(job_id, status, error=None, attempt=None, *, heartbeat=False):
+def update_job_status(job_id, status, error=None, attempt=None, *, heartbeat=False, retry_after_seconds=None):
+    """PATCH a job's status. Returns a ``StatusReply``, truthy when the backend accepted it.
+
+    ``retry_after_seconds`` asks for a deferral (refusal plan §5): back to PENDING with the same
+    attempt, not dispatched again before then.
+    """
     if not job_id:
-        return False
+        return StatusReply(False)
     url = CALLBACK_URL.replace("/jobs/callback", f"/jobs/{job_id}/status")
     payload = {"status": status}
     if error:
@@ -129,6 +166,8 @@ def update_job_status(job_id, status, error=None, attempt=None, *, heartbeat=Fal
         authority = current_attempt.get()
         if authority is not None:
             payload["progress"] = str(authority.progress)
+    if retry_after_seconds is not None:
+        payload["retryAfterSeconds"] = str(retry_after_seconds)
     try:
         return _patch_job_status(url, payload)
     except Exception as e:
@@ -136,7 +175,7 @@ def update_job_status(job_id, status, error=None, attempt=None, *, heartbeat=Fal
             f"[RQ Worker] Failed to update job {job_id} status to {status} after retries: {e} — "
             f"the backend will hold it PROCESSING until the stale sweeper requeues it"
         )
-        return False
+        return StatusReply(False)
 
 
 class JobHeartbeat:
@@ -157,7 +196,13 @@ class JobHeartbeat:
                 return
             try:
                 authority.check()
-                if not update_job_status(self.job_id, "PROCESSING", heartbeat=True):
+                reply = update_job_status(self.job_id, "PROCESSING", heartbeat=True)
+                if reply.terminal:
+                    # The result callback already finished the job; this attempt's work is done
+                    # and there is nothing left to keep alive.
+                    logger.info(f"[RQ Worker] Job {self.job_id} already settled as {reply.terminal}; heartbeat stops")
+                    return
+                if not reply:
                     authority.revoked.set()
                     return
             except AttemptExpired:
@@ -195,9 +240,33 @@ def _seconds_since(iso_timestamp) -> float | None:
     return max(0.0, (now - created).total_seconds())
 
 
+def _retry_or_fail(job_id, attempt, max_attempts, error):
+    if attempt < max_attempts:
+        logger.error(
+            f"[RQ Worker] Job {job_id} failed on attempt {attempt}/{max_attempts}. "
+            f"Marking as PENDING for retry by backend."
+        )
+        update_job_status(job_id, "PENDING", str(error), attempt + 1)
+    else:
+        logger.error(f"[RQ Worker] Job {job_id} failed on attempt {attempt}/{max_attempts}. Max attempts reached.")
+        update_job_status(job_id, "FAILED", str(error), attempt)
+
+
+def _defer(job_id, attempt, parked: ProviderParked) -> bool:
+    """Ask the backend to hold the job until the park lapses, keeping its attempt (§5)."""
+    seconds = min(MAX_DEFERRAL_SECONDS, max(MIN_DEFERRAL_SECONDS, math.ceil(parked.retry_after)))
+    if update_job_status(job_id, "PENDING", str(parked), attempt, retry_after_seconds=seconds):
+        logger.warning(f"[RQ Worker] Job {job_id} deferred {seconds}s: {parked}")
+        return True
+    # Refused, for instance once the job has used its deferrals: it fails the ordinary way.
+    logger.warning(f"[RQ Worker] Job {job_id}: deferral refused; treating the park as a failure")
+    return False
+
+
 def process_job_rq(queue_name, job_data):
     job_id = job_data.get("jobId")
     authority_token = bind_attempt(job_data)
+    outcome_token = begin_job()
     heartbeat = None
     # Every job the worker runs comes through here, which makes this the one place the pipeline's
     # trace id needs binding. The backend has been sending it in the payload as "traceId" all along;
@@ -305,10 +374,24 @@ def process_job_rq(queue_name, job_data):
         elif queue_name == "queue:qa-re-ocr":
             process_qa_re_ocr(job_data)
 
+        if settled_by_callback():
+            # §5, one terminal writer: the accepted callback finished the job, possibly as FAILED
+            # or NEEDS_REVIEW. A COMPLETED sent now could only contradict it.
+            logger.info(
+                "[RQ Worker] Job %s (%s) callback accepted in %.1fs; backend owns its outcome",
+                job_id,
+                stage,
+                time.perf_counter() - started,
+            )
+            return
         if not update_job_status(job_id, "COMPLETED"):
             logger.warning("[RQ Worker] Job %s completion was not accepted", job_id)
             return
         logger.info(f"[RQ Worker] Job {job_id} ({stage}) completed in {time.perf_counter() - started:.1f}s")
+    except ProviderParked as parked:
+        logger.warning(f"[RQ Worker] Job {job_id} ({stage}): {parked}")
+        if not _defer(job_id, attempt, parked):
+            _retry_or_fail(job_id, attempt, max_attempts, parked)
     except Exception as e:
         # logger.exception attaches the traceback to the log record, so it goes through the same
         # handler as everything else and carries the trace id. traceback.print_exc() wrote straight
@@ -323,18 +406,12 @@ def process_job_rq(queue_name, job_data):
             # same work -- a whole CTD pass for cleanup -- and be refused the same way.
             logger.warning(f"[RQ Worker] Job {job_id}: callback refused as not current (409); not retrying")
             update_job_status(job_id, "FAILED", str(e), attempt)
-        elif attempt < max_attempts:
-            logger.error(
-                f"[RQ Worker] Job {job_id} failed on attempt {attempt}/{max_attempts}. "
-                f"Marking as PENDING for retry by backend."
-            )
-            update_job_status(job_id, "PENDING", str(e), attempt + 1)
         else:
-            logger.error(f"[RQ Worker] Job {job_id} failed on attempt {attempt}/{max_attempts}. Max attempts reached.")
-            update_job_status(job_id, "FAILED", str(e), attempt)
+            _retry_or_fail(job_id, attempt, max_attempts, e)
     finally:
         if heartbeat is not None:
             heartbeat.close()
+        end_job(outcome_token)
         current_attempt.reset(authority_token)
         # Jobs run concurrently on reused threads; an id left bound would label the next unrelated
         # job's output with this one's pipeline.

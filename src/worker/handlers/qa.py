@@ -26,6 +26,7 @@ from worker.config import (
     redis_client,
 )
 from worker.provider_config import get_config_loader
+from worker.services.job_outcome import mark_settled_by_callback
 from worker.services.refusal import (
     agreeing_outputs,
     classify_structured,
@@ -1117,6 +1118,7 @@ You MUST return a JSON object containing a "results" key with an array of object
     try:
         res = requests.post(f"{CALLBACK_URL}/qa", json=callback_payload, headers=backend_headers(), timeout=(5, 30))
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.debug(f"[QA] Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"[QA] Failed to post QA callback to backend: {e}")
@@ -1202,6 +1204,7 @@ def _auto_pass_all(job_data):
     try:
         res = requests.post(f"{CALLBACK_URL}/qa", json=callback_payload, headers=backend_headers(), timeout=(5, 30))
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.debug(f"[QA] Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"[QA] Failed to post QA callback to backend: {e}")
@@ -1389,6 +1392,7 @@ You MUST return a JSON object containing a "results" key with an array of object
     try:
         res = requests.post(f"{CALLBACK_URL}/qa", json=callback_payload, headers=backend_headers(), timeout=(5, 30))
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.debug(f"[QA] Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"[QA] Failed to post QA callback to backend: {e}")
@@ -1982,6 +1986,7 @@ def _process_qa_vlm(job_data):
     try:
         res = requests.post(f"{CALLBACK_URL}/qa", json=callback_payload, headers=backend_headers(), timeout=(5, 30))
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.debug(f"[QA] Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"[QA] Failed to post QA callback to backend: {e}")
