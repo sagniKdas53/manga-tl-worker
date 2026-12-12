@@ -32,6 +32,7 @@ from worker.services.call_outcome import (
     classify_response,
     policy_code,
 )
+from worker.services.late_usage import new_call_id
 from worker.services.reasoning import current_answer_tokens, current_effort, plan_reasoning
 from worker.services.refusal import classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
@@ -655,6 +656,9 @@ class LLMClient:
         """Execute HTTP request with Tenacity backoff."""
         start = time.perf_counter()
         while True:
+            # Refusal plan §6: an immutable ID per outbound request, assigned before it is sent and
+            # carried by its usage record, on time or late (services/late_usage.py).
+            call_id = new_call_id()
             try:
                 response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
             except requests.exceptions.Timeout as e:
@@ -736,7 +740,7 @@ class LLMClient:
             DEGRADED_FORMATS.add((self.provider, self.model))
         elif self._strict_format and isinstance(payload.get("response_format"), dict):
             STRICT_FORMATS.add((self.provider, self.model))
-        return self._parse_response(response.json(), time.perf_counter() - start)
+        return self._parse_response(response.json(), time.perf_counter() - start, call_id=call_id)
 
     def _relax_routing(self, payload: dict, detail: str) -> None:
         """Answer an OpenRouter routing 404 by turning off the filter that left no host, then retrying.
@@ -804,7 +808,7 @@ class LLMClient:
             PROVIDER_COOLDOWNS[self.provider] = time.time() + cooldown_time
         return cooldown_time
 
-    def _parse_response(self, data: dict, elapsed: float) -> LLMResponse:
+    def _parse_response(self, data: dict, elapsed: float, call_id: str = "") -> LLMResponse:
         """Normalize response JSON from Anthropic or OpenAI format."""
         with _STATE_LOCK:
             PROVIDER_CONSECUTIVE_429S.pop(self.provider, None)
@@ -918,6 +922,7 @@ class LLMClient:
             model_resolved=model_resolved,
             duration_ms=duration_ms,
             authoritative_cost=authoritative_cost,
+            call_id=call_id,
         )
         if cost is not None:
             logger.info(f"{self.req_prefix}Cost ({cost_source}): ${cost:.5f}")
