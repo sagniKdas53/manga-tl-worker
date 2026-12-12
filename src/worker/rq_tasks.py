@@ -36,6 +36,7 @@ from worker.handlers import (
 from worker.job_attempt import AttemptExpired, bind_attempt, current_attempt
 from worker.services.job_outcome import begin_job, end_job, settled_by_callback
 from worker.services.llm_client import ProviderParked
+from worker.services.reasoning import bind_effort, reset_effort
 from worker.services.refusal import reset_refusal_counts
 from worker.utils.rate_limit import reset_job_costs
 
@@ -240,6 +241,15 @@ def _seconds_since(iso_timestamp) -> float | None:
     return max(0.0, (now - created).total_seconds())
 
 
+def _stage_effort(queue_name, job_data):
+    """The job's reasoning effort for its stage: translation's, QA's, or none."""
+    if queue_name in ("queue:translation", "queue:region-redo-tl"):
+        return job_data.get("tlReasoningEffort")
+    if queue_name == "queue:qa":
+        return job_data.get("qaReasoningEffort")
+    return ""
+
+
 def _retry_or_fail(job_id, attempt, max_attempts, error):
     if attempt < max_attempts:
         logger.error(
@@ -267,6 +277,8 @@ def process_job_rq(queue_name, job_data):
     job_id = job_data.get("jobId")
     authority_token = bind_attempt(job_data)
     outcome_token = begin_job()
+    # Refusal plan §6: the reasoning effort chosen for this stage, snapshotted into the job.
+    effort_token = bind_effort(_stage_effort(queue_name, job_data))
     heartbeat = None
     # Every job the worker runs comes through here, which makes this the one place the pipeline's
     # trace id needs binding. The backend has been sending it in the payload as "traceId" all along;
@@ -412,6 +424,7 @@ def process_job_rq(queue_name, job_data):
         if heartbeat is not None:
             heartbeat.close()
         end_job(outcome_token)
+        reset_effort(effort_token)
         current_attempt.reset(authority_token)
         # Jobs run concurrently on reused threads; an id left bound would label the next unrelated
         # job's output with this one's pipeline.

@@ -32,6 +32,7 @@ from worker.services.call_outcome import (
     classify_response,
     policy_code,
 )
+from worker.services.reasoning import current_answer_tokens, current_effort, plan_reasoning
 from worker.services.refusal import classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
 
@@ -360,6 +361,9 @@ class LLMClient:
         # What a 404 from OpenRouter's routing has turned off for this client's calls: "hosts" (the
         # quantization and ignore filters), "reasoning", "require_parameters". See _relax_routing.
         self._relaxed_routing: set[str] = set()
+        # The reasoning field this client sends to OpenRouter (refusal plan §6). The job's effort
+        # for its stage, gated on the model's catalogued capability; unset keeps the old budget.
+        self._reasoning_plan = None
         # The typed result of the most recent call(); see CallOutcome.
         self.last_outcome: CallOutcome | None = None
 
@@ -527,9 +531,30 @@ class LLMClient:
                         payload["plugins"] = [{"id": "response-healing"}]
 
             if self.provider == "openrouter":
-                payload["reasoning"] = {"max_tokens": REASONING_MAX_TOKENS}
+                plan = self._plan_reasoning()
+                payload["max_tokens"] = plan.max_tokens
+                if plan.reasoning is not None:
+                    payload["reasoning"] = dict(plan.reasoning)
 
         return payload
+
+    def _plan_reasoning(self):
+        if self._reasoning_plan is None:
+            effort = current_effort()
+            capability = get_config_loader().reasoning_capability(self.provider, self.model) if effort else None
+            self._reasoning_plan = plan_reasoning(
+                capability,
+                effort,
+                answer_tokens=current_answer_tokens(),
+                floor=DEFAULT_MAX_OUTPUT_TOKENS,
+                legacy_budget=REASONING_MAX_TOKENS,
+            )
+            if self._reasoning_plan.note:
+                logger.info(
+                    f"{self.req_prefix}Reasoning for {self.model}: effort={effort} -> "
+                    f"{self._reasoning_plan.reasoning} ({self._reasoning_plan.note})"
+                )
+        return self._reasoning_plan
 
     def _inject_routing_and_caching(self, payload: dict):
         """Inject routing parameters, OpenRouter prompt caching, and session tracking."""
@@ -749,8 +774,9 @@ class LLMClient:
             relax, change = "require_parameters", "require_parameters, so a host may ignore the schema"
             routing.pop("require_parameters")
             # Without require_parameters a host may take reasoning or not, so the cap goes back on.
-            if "reasoning" in self._relaxed_routing:
-                payload["reasoning"] = {"max_tokens": REASONING_MAX_TOKENS}
+            restored = self._plan_reasoning().reasoning
+            if "reasoning" in self._relaxed_routing and restored is not None:
+                payload["reasoning"] = dict(restored)
         else:
             return
         self._relaxed_routing.add(relax)
