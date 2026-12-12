@@ -404,3 +404,38 @@ def test_a_timely_reply_uses_the_models_deadline_and_resets_its_streak(no_backlo
     with patch.object(qa, "QA_VLM_MODEL_DEADLINE_S", 0.05), patch.object(qa, "record_timely") as timely:
         assert qa._ask_vlm_with_deadline("m/slow", slowish, provider="openrouter") == "reply"
     timely.assert_called_once_with("openrouter", "m/slow")
+
+
+@pytest.mark.parametrize("asked, expected", [("", "provider/default-vlm"), ("m/vlm", "m/vlm")])
+def test_the_deadline_is_looked_up_for_the_model_really_called(monkeypatch, asked, expected):
+    from worker.handlers import qa
+
+    monkeypatch.setattr(qa, "_qa_default_model", lambda prov, task: "provider/default-vlm")
+    monkeypatch.setattr(qa, "_vlm_qa_prompt", lambda *a, **k: "prompt")
+    seen = MagicMock(return_value=None)
+    monkeypatch.setattr(qa, "_ask_vlm_with_deadline", seen)
+    ask = qa._vision_asker(
+        provider="openrouter",
+        api_key="k",
+        routing_strategy=None,
+        image_base64="img",
+        tiled=False,
+        qa_regions=[{"id": "r1"}],
+        uncertain_regions=[],
+        uuid_by_label={"1": "r1"},
+    )
+    assert ask(asked, ["r1"], [], {}) == ({}, {})
+    assert seen.call_args.args[0] == expected
+    assert seen.call_args.args[4] == asked, "the call itself still resolves the model as before"
+
+
+@pytest.mark.parametrize("jobs, workers, expected", [("", "3", 3), ("x", "", 5), ("2", "3", 2), (None, None, 5)])
+def test_the_concurrency_setting_keeps_its_fallback_parsing(monkeypatch, jobs, workers, expected):
+    from worker.handlers import qa
+
+    for key, value in (("CONCURRENT_JOBS", jobs), ("CONCURRENT_WORKERS", workers)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    assert qa._env_int("CONCURRENT_JOBS", qa._env_int("CONCURRENT_WORKERS", 5)) == expected

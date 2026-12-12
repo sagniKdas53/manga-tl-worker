@@ -56,15 +56,24 @@ logger = logging.getLogger(__name__)
 # before the chain moved on. This caps one model's whole turn, retries included.
 QA_VLM_MODEL_DEADLINE_S = float(os.environ.get("QA_VLM_MODEL_DEADLINE_S", "55"))
 
+
 # Refusal plan §6: an abandoned call still holds a thread until its own HTTP timeouts end it. Each
 # deadline-bound call reserves a slot before it starts and gives it back when its thread finishes,
 # on time or not. A job runs one vision call at a time, so the jobs' own calls need at most
 # MAX_CONCURRENT_JOBS slots; QA_LATE_CALLS_MAX more are room for calls past their deadline. With
 # every slot taken, the next call is skipped (reason ``late_backlog``) instead of starting another
 # thread, so one slow endpoint cannot use up the worker's capacity.
-QA_LATE_CALLS_MAX = max(1, int(os.environ.get("QA_LATE_CALLS_MAX", "4")))
+def _env_int(key: str, default: int) -> int:
+    # worker.concurrency's parsing: an empty or invalid value falls back to the default.
+    try:
+        return int(os.environ.get(key, "").strip())
+    except ValueError:
+        return default
+
+
+QA_LATE_CALLS_MAX = max(1, _env_int("QA_LATE_CALLS_MAX", 4))
 # The same setting worker.concurrency reads (not imported: that module imports the job runner).
-MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("CONCURRENT_JOBS", os.environ.get("CONCURRENT_WORKERS", "5"))))
+MAX_CONCURRENT_JOBS = max(1, _env_int("CONCURRENT_JOBS", _env_int("CONCURRENT_WORKERS", 5)))
 _LATE_LOCK = threading.Lock()
 _calls_in_flight = 0
 
@@ -1878,8 +1887,10 @@ def _vision_asker(
                 return {}, {}
             reply = try_local_vlm_vision(local_vlm_model, prompt, image_base64, QA_VLM_JSON_SCHEMA)
         else:
+            # The deadline belongs to the model really called: with no model set that is the
+            # provider's default, which _qa_cloud_vlm only resolves inside the call.
             reply = _ask_vlm_with_deadline(
-                model,
+                model or _qa_default_model(provider, "qaVLM") or model,
                 functools.partial(_qa_cloud_vlm, outcome=outcome),
                 provider,
                 api_key,
