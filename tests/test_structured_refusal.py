@@ -12,6 +12,7 @@ apart. All text here is invented.
 from unittest.mock import MagicMock, patch
 
 import worker.services.translation as tl
+from tests.redo_models import REFUSE, scripted_redo
 from tests.test_redo_pipeline import get_dummy_image_bytes
 from worker.handlers.redo import process_region_redo
 from worker.services.translation import (
@@ -82,24 +83,31 @@ def test_a_junk_refused_value_does_not_crash_or_count():
 
 
 @patch("worker.handlers.redo.download_image")
-@patch("worker.handlers.redo.translate_text")
 @patch("worker.handlers.redo.requests.get")
 @patch("worker.handlers.redo.requests.post")
-def test_a_refused_redo_says_so_in_its_callback(mock_post, mock_get, mock_translate, mock_download):
+def test_a_refused_redo_says_so_in_its_callback(mock_post, mock_get, mock_download):
     """A refused redo and a timed-out redo both leave the region's previous text in place and look
     identical in the Reader. Only the reported reason tells the user whether to pick a different
     model or simply try again."""
-    from worker.services.refusal import REFUSED, UNREADABLE, Verdict
+    from worker.services.call_outcome import PROVIDER_BLOCKED, UNREADABLE, CallOutcome
+
+    def whole(kind, cause):
+        def answer(outcome, _kind=kind, _cause=cause):
+            outcome["call"] = CallOutcome(_kind, cause=_cause, model="P", dispatched=True)
+            return None
+
+        return answer
 
     cases = [
-        (Verdict(REFUSED, "declared_refusal", "it felt explicit"), "refused", "it felt explicit"),
-        (Verdict(UNREADABLE, "illegible"), "unreadable", None),
-        (None, "unavailable", None),
+        # A declared refusal, and the primary's bare answer declines too.
+        ({("P", "full"): REFUSE, ("P", "bare"): REFUSE}, "refused", "it felt explicit"),
+        ({("P", "full"): whole(UNREADABLE, "illegible")}, "unreadable", None),
+        ({("P", "full"): whole(PROVIDER_BLOCKED, "PROHIBITED_CONTENT")}, "provider_blocked", None),
+        ({}, "unavailable", None),
     ]
-    for verdict, expect_reason, expect_detail in cases:
+    for plan, expect_reason, expect_detail in cases:
         mock_get.reset_mock()
         mock_post.reset_mock()
-        mock_translate.reset_mock()
 
         mock_get_res = MagicMock()
         mock_get_res.status_code = 200
@@ -112,16 +120,16 @@ def test_a_refused_redo_says_so_in_its_callback(mock_post, mock_get, mock_transl
         mock_download.return_value = get_dummy_image_bytes()
         mock_post.return_value = MagicMock(status_code=200)
 
-        def translate(*args, outcome=None, _verdict=verdict, **kwargs):
-            # Bound as a default so each pass of the loop keeps its own verdict (ruff B023):
-            # a late-binding closure would have reported the last case's verdict for all three.
-            if outcome is not None and _verdict is not None:
-                outcome["verdict"] = _verdict
-            return None
-
-        mock_translate.side_effect = translate
-
-        process_region_redo({"imageId": "image-uuid-1", "regionId": "region-uuid-1", "redoType": "translation"})
+        job = {
+            "imageId": "image-uuid-1",
+            "regionId": "region-uuid-1",
+            "redoType": "translation",
+            "tlProvider": "openrouter",
+            "tlModel": "P",
+            "tlRefusalFallbackModels": [],
+        }
+        with scripted_redo(plan, reason="it felt explicit"):
+            process_region_redo(job)
 
         mock_post.assert_called_once()
         payload = mock_post.call_args[1]["json"]
@@ -131,6 +139,8 @@ def test_a_refused_redo_says_so_in_its_callback(mock_post, mock_get, mock_transl
         )
         if expect_detail:
             assert expect_detail in (payload.get("refusalDetail") or "")
+        else:
+            assert "refusalDetail" not in payload
         # Nothing may be reported as text: the backend keeps the region's previous translation
         # only because this attempt sends none.
         assert "translatedText" not in payload

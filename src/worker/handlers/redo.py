@@ -6,7 +6,22 @@ import requests
 
 from worker.config import CALLBACK_URL, backend_headers, logger
 from worker.services.ocr import perform_redo_ocr
-from worker.services.translation import build_context_string, translate_text
+from worker.services.translation import (
+    build_context_string,
+    resolve_fallback_target,
+    translate_bare,
+    translate_batch_llm,
+    translation_schema,
+)
+from worker.services.translation_recovery import (
+    BARE,
+    FULL,
+    Ladder,
+    Settings,
+    eligible_alternate,
+    ordinary_alternates,
+    refusal_alternates,
+)
 from worker.utils.image import download_image
 from worker.utils.text import detect_language
 
@@ -69,6 +84,139 @@ def page_context_for_region(image_info, region_id):
             + "\nTranslate only the Text below; the lines above are context.\n"
         )
     return context or None
+
+
+# Why a redo asked for "another model" produced nothing without asking anyone (32 chars max, the
+# backend's failure-reason column): the action was impossible, and the primary is never quietly
+# asked in its place.
+NO_ALTERNATE = "no_alternate"
+
+
+def redo_translation(job_data, image_info, region, request_id):
+    """One region's manual translation redo, through the same ladder as the page translation.
+
+    Refusal plan §1/§4: one resolver for batch, individual and manual redo.
+
+    - default (neither flag): the region alone with its page context on the job's primary, then
+      the §1 path on a decline (one refusal alternate with context, then bare).
+    - ``bareContext``: one bare request to the primary. Its decline is final.
+    - ``startAtFallback``: skip the primary; the first eligible refusal alternate with context, and
+      on its decline that same alternate bare. With ``bareContext`` too: one bare request to it.
+      With no eligible alternate, nothing is asked: the result says ``no_alternate``.
+
+    With fallbacks on, a default or bare redo whose pinned key is rejected or parked takes the
+    authorized cross-provider failover, as the page translation does. ``startAtFallback`` never
+    crosses: the alternate it names is the one model that redo may use.
+
+    Returns ``(state, metrics)``: the region's ladder state (None when nothing could be asked) and
+    the ladder's record.
+    """
+    from worker.config import TL_CONFIG
+
+    req_prefix = f"[{request_id}] "
+    provider = job_data.get("tlProvider") or TL_CONFIG.provider
+    primary = job_data.get("tlModel") or TL_CONFIG.llm_model or ""
+    use_fallback = job_data.get("useFallbackModels", True)
+    use_fallback = True if use_fallback is None else bool(use_fallback)
+    bare = _truthy(job_data.get("bareContext"))
+    start_at_fallback = _truthy(job_data.get("startAtFallback"))
+    refusal_list = refusal_alternates(job_data)
+    routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
+    source_lang = region.get("detectedLanguage") or job_data.get("sourceLanguage") or "ja"
+    # `targetLanguage` was once ignored here, so a series targeting anything but English was
+    # redone into English.
+    target_lang = job_data.get("targetLanguage") or "en"
+    schema = translation_schema(bool(job_data.get("refusalFields")))
+
+    first = primary
+    alternates = refusal_list
+    if start_at_fallback:
+        target = eligible_alternate(provider, primary, refusal_list, use_fallback)
+        if target is None:
+            logger.info(
+                f"{req_prefix}Redo asked for another model, but none is eligible "
+                f"(fallbacks={'on' if use_fallback else 'off'}, alternates={len(refusal_list)}); nothing asked"
+            )
+            return None, None
+        # The alternate is the one model this redo may use: its decline goes to its own bare
+        # request, never to a second alternate.
+        first, alternates = target[1], []
+    # Format recovery through ordinary alternates is the automatic contextual path's; a manual
+    # bare or alternate redo asks only the model it names.
+    fallback_target = (
+        resolve_fallback_target(provider, primary, TL_CONFIG.resolve_key(provider), use_fallback)
+        if use_fallback
+        else None
+    )
+    ordinary = [] if (bare or start_at_fallback) else ordinary_alternates(job_data, provider, first, fallback_target)
+    context_str = "" if bare else (page_context_for_region(image_info, region["id"]) or "")
+
+    def credential_failover():
+        """The authorized cross-provider failover, as the page handler has it: asked only once the
+        pinned key was rejected or is parked. A redo that names its alternate does not cross."""
+        target = resolve_fallback_target(provider, primary, TL_CONFIG.resolve_key(provider), use_fallback, req_prefix)
+        if target and target[0] != provider:
+            return (target[0], target[2])
+        return None
+
+    def call_batch(regions, model, outcome):
+        return translate_batch_llm(
+            regions,
+            context_str,
+            schema,
+            request_id=request_id,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            provider=model[0],
+            llm_model=model[1],
+            routing_strategy=routing_strategy,
+            last_outcome=outcome,
+        )
+
+    def call_bare(target_region, model, outcome):
+        return translate_bare(
+            target_region["id"],
+            target_region["text"],
+            provider=model[0],
+            model=model[1],
+            source_lang=source_lang,
+            target_lang=target_lang,
+            response_schema=schema,
+            request_id=request_id,
+            routing_strategy=routing_strategy,
+            outcome=outcome,
+        )
+
+    logger.info(
+        f"{req_prefix}Redo translation: model={provider}/{first or '-'} "
+        f"context={'bare' if bare else 'full'} start_at_fallback={start_at_fallback} "
+        f"fallbacks={'on' if use_fallback else 'off'} refusal_alternates={len(alternates)}"
+    )
+    ladder = Ladder(
+        Settings(
+            provider=provider,
+            primary=first,
+            use_fallback_models=use_fallback,
+            refusal_alternates=alternates,
+            ordinary=ordinary,
+            credential_failover=credential_failover if use_fallback and not start_at_fallback else None,
+            response_schema=schema,
+            context_str=context_str,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            routing_strategy=routing_strategy,
+            max_batch_size=1,
+            request_id=request_id,
+            concurrency=1,
+            initial_mode=BARE if bare else FULL,
+        ),
+        [region],
+        [[region]],
+        call_batch=call_batch,
+        call_bare=call_bare,
+    )
+    states = ladder.run()
+    return states[region["id"]], ladder.metrics()
 
 
 def process_region_redo(job_data):
@@ -175,67 +323,31 @@ def process_region_redo(job_data):
 
     elif redo_type == "translation":
         try:
-            text = region["text"]
-            lang = region["detectedLanguage"]
-            # Two switches the Element Inspector can set per redo. "Bare" sends the region's own
-            # source text and the instruction, nothing else -- no page manifest, no series
-            # metadata, no sibling lines -- which is the cheapest test of whether the breadth of
-            # the prompt is what a model is objecting to.
-            bare_context = _truthy(job_data.get("bareContext"))
-            # `useFallbackModels` was ignored here, so a region redo always ran with the fallback
-            # ladder on even when the chapter had it switched off.
-            use_fallback_models = job_data.get("useFallbackModels", True)
-            if use_fallback_models is None:
-                use_fallback_models = True
-            # `targetLanguage` was ignored too, so a series targeting anything but English was
-            # redone into English.
-            target_lang = job_data.get("targetLanguage") or "en"
-            context_str = None if bare_context else page_context_for_region(image_info, region_id)
-            logger.info(
-                f"{req_prefix}Redo Translation options: bare_context={bare_context} "
-                f"use_fallback_models={use_fallback_models} target_lang={target_lang} "
-                f"start_at_fallback={_truthy(job_data.get('startAtFallback'))}"
-            )
-            tl_outcome = {}
-            translated = translate_text(
-                text,
-                source_lang=lang,
-                target_lang=target_lang,
-                request_id=request_id,
-                use_fallback_models=bool(use_fallback_models),
-                provider=job_data.get("tlProvider"),
-                model=job_data.get("tlModel"),
-                context_str=context_str,
-                start_at_fallback=_truthy(job_data.get("startAtFallback")),
-                outcome=tl_outcome,
-            )
+            state, metrics = redo_translation(job_data, image_info, region, request_id)
             # Only report text when there is text. The backend keeps the region's previous
             # translation when a redo produced nothing, and it needs `redoType` to know which
             # job this callback belongs to without inferring it from the payload's shape.
-            if translated is not None and str(translated).strip():
-                callback_payload["translatedText"] = translated
+            if state is not None and state.accepted is not None:
+                callback_payload["translatedText"] = state.accepted["translatedText"]
                 callback_payload["translationFailed"] = False
+                if state.answered_by:
+                    callback_payload["modelIdentifier"] = "/".join(state.answered_by)
+                callback_payload["contextMode"] = state.accepted_mode
+                callback_payload["recoveryStage"] = state.accepted_stage
             else:
                 callback_payload["translationFailed"] = True
-                # Say which kind of nothing this was. A refused redo and a timed-out redo both
-                # leave the region's previous translation in place and look identical in the
-                # Reader; only this tells the user whether to change the model or just try again.
-                # The single-region path sends no JSON, so there is no declared reason here --
-                # the classifier's verdict is all there is.
-                verdict = tl_outcome.get("verdict")
-                if verdict is not None and verdict.refused:
-                    callback_payload["failureReason"] = "refused"
-                    # Only when the model actually said something. `category` is the provider's
-                    # own refusal category where one came back; our own wording must not be
-                    # quoted to the user as the model's stated reason.
-                    if verdict.category:
-                        callback_payload["refusalDetail"] = verdict.category
-                elif verdict is not None and verdict.unreadable:
-                    callback_payload["failureReason"] = "unreadable"
-                else:
-                    callback_payload["failureReason"] = "unavailable"
+                # Say which kind of nothing this was: a refusal needs a different model, an
+                # unreadable source needs re-OCR, a block or a missing alternate needs a person,
+                # and only "unavailable" clears by itself.
+                callback_payload["failureReason"] = NO_ALTERNATE if state is None else (state.failure or "unavailable")
+                # Only the model's own stated reason is quoted to the user, never our wording.
+                if state is not None and state.stated_reason:
+                    callback_payload["refusalDetail"] = state.stated_reason
+            if metrics is not None:
+                callback_payload["recovery"] = metrics
             logger.info(
-                f"{req_prefix}Redo translation for {region_id}: failed={translated is None} "
+                f"{req_prefix}Redo translation for {region_id}: "
+                f"failed={callback_payload['translationFailed']} "
                 f"reason={callback_payload.get('failureReason') or '-'}"
             )
         except Exception as e:
