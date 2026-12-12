@@ -674,8 +674,9 @@ def try_cloud_ai_vision(
     system_prompt=None,
     request_id=None,
     routing_strategy=None,
+    outcome=None,
 ):
-    """Cloud VLM single-image completion."""
+    """Cloud VLM single-image completion. ``outcome`` works as in :func:`try_cloud_ai`."""
     client = LLMClient(
         provider=provider,
         api_key=api_key,
@@ -714,7 +715,7 @@ def try_cloud_ai_vision(
 
     sys_prompt = system_prompt or (json_system_prompt(response_schema) if response_schema else None)
     call = client.call(messages, system_prompt=sys_prompt, response_schema=response_schema)
-    return _content_of(call, stage="try_cloud_ai_vision")
+    return _content_of(call, outcome, stage="try_cloud_ai_vision")
 
 
 def try_cloud_ai_vision_batch(

@@ -442,4 +442,8 @@ def test_hybrid_vlm_pass_classifies_uncertain_cleanup_regions(
     assert any(isinstance(arg, str) and "UNCERTAIN REGIONS" in arg for arg in sent), "the prompt asks about it"
     final = mock_post.call_args_list[-1].kwargs["json"]
     assert [r["regionId"] for r in final["qaResults"]] == ["region-a"]
-    assert final["uncertainChecks"] == [{"regionId": "region-u", "kind": "dialogue", "reason": "a caption"}]
+    # As in VLM mode, each check also names the model that made it.
+    assert [{k: v for k, v in c.items() if k != "model"} for c in final["uncertainChecks"]] == [
+        {"regionId": "region-u", "kind": "dialogue", "reason": "a caption"}
+    ]
+    assert all("model" in c for c in final["uncertainChecks"])
