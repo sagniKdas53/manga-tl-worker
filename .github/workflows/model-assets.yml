@@ -2,7 +2,7 @@ name: Model assets
 
 # Builds the three local models the worker pins from their public sources with
 # scripts/build_model_assets.sh and checks them against the SHA-256 pins in src/worker/config.py,
-# so a change to the build or to a pin is caught here before manga-tl's browser release gate
+# so a change to the build or to a pin (config.py) is caught here before manga-tl's browser release gate
 # (which runs the same script) depends on it.
 #
 # Build and verify only: nothing is uploaded or published. The models' licenses must be reviewed
@@ -16,6 +16,7 @@ on:
     paths:
       - ".github/workflows/model-assets.yml"
       - "scripts/build_model_assets.sh"
+      - "src/worker/config.py"
       - "src/worker/utils/export_yolo.py"
   workflow_dispatch:
 
@@ -35,5 +36,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      # The export tools go into a throwaway virtual environment, never the runner's Python.
       - name: Build and check against the pins
-        run: scripts/build_model_assets.sh --install --allow-yolo-drift "$RUNNER_TEMP/models"
+        run: |
+          uv venv --python "$(which python)" "$RUNNER_TEMP/export-venv"
+          . "$RUNNER_TEMP/export-venv/bin/activate"
+          scripts/build_model_assets.sh --install --allow-yolo-drift "$RUNNER_TEMP/models"

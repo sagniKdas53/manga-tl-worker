@@ -19,8 +19,9 @@
 # the mismatch is printed as a warning (the worker logs the same warning when it loads the file).
 #
 # Usage: scripts/build_model_assets.sh [--install] [--allow-yolo-drift] OUT_DIR
-#   --install  pip-install the export tools (CPU torch, ultralytics, onnx, ...) into the current
-#              python first; meant for a throwaway CI runner, never a system interpreter.
+#   --install  install the export tools (CPU torch, ultralytics, onnx, ...) into the active
+#              virtual environment first, with uv when it is on PATH (pip otherwise). Refused
+#              outside a virtual environment: never into a system or user interpreter.
 set -euo pipefail
 
 install=false
@@ -44,11 +45,27 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 if $install; then
-  python -m pip install --upgrade pip
-  python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-  python -m pip install ultralytics onnx onnxslim onnxruntime huggingface_hub
+  if [ -z "${VIRTUAL_ENV:-}" ]; then
+    echo "--install needs an active virtual environment (uv venv DIR && . DIR/bin/activate)" >&2
+    exit 2
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    pip_install=(uv pip install --python "$VIRTUAL_ENV/bin/python")
+  else
+    pip_install=("$VIRTUAL_ENV/bin/python" -m pip install)
+  fi
+  "${pip_install[@]}" --index-url https://download.pytorch.org/whl/cpu torch torchvision
+  "${pip_install[@]}" ultralytics onnx onnxslim onnxruntime huggingface_hub
 fi
-python -m pip freeze | grep -iE '^(torch|torchvision|ultralytics|onnx|onnxslim|onnxruntime|huggingface.hub)==' || true
+python - <<'PY'
+from importlib import metadata
+
+for name in ("torch", "torchvision", "ultralytics", "onnx", "onnxslim", "onnxruntime", "huggingface_hub"):
+    try:
+        print(f"{name}=={metadata.version(name)}")
+    except metadata.PackageNotFoundError:
+        print(f"{name}: not installed")
+PY
 
 echo "== AOT inpainter"
 curl -fsSL --retry 3 -o "$out/lama_aot.onnx" \
