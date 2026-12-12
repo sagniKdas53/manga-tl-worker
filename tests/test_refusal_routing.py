@@ -8,6 +8,7 @@ A `ContentRefusedError` was worse -- recorded as "unavailable", which bought thr
 
 from unittest.mock import patch
 
+from worker.services.call_outcome import OPERATIONAL, CallOutcome, classify_response
 from worker.services.llm_client import LLMResponse
 from worker.services.refusal import REFUSED, Verdict, record_refusal_outcome, refusal_counts, reset_refusal_counts
 from worker.services.translation import translate_batch_llm, try_cloud_ai
@@ -19,10 +20,15 @@ def _response(content, **kw):
     return LLMResponse(content=content, model=kw.pop("model", "m1"), provider=kw.pop("provider", "openai"), **kw)
 
 
+def _classified(content, **kw):
+    """What LLMClient.call() makes of a reply: the response, classified once, for every adapter."""
+    return classify_response(_response(content, **kw), provider="openai", model="m1", expected_json=False)
+
+
 def test_a_provider_refusal_reads_as_no_answer():
     """`refused` on the response must not reach the caller as content."""
     with patch("worker.services.translation.LLMClient") as client_cls:
-        client_cls.return_value.complete.return_value = _response(
+        client_cls.return_value.call.return_value = _classified(
             "I can't translate this.", refused=True, refusal_reason="provider_stop_reason"
         )
         outcome = {}
@@ -33,7 +39,7 @@ def test_a_provider_refusal_reads_as_no_answer():
 def test_a_refusal_in_the_text_reads_as_no_answer():
     """Providers do not always flag it; the text alone has to be enough."""
     with patch("worker.services.translation.LLMClient") as client_cls:
-        client_cls.return_value.complete.return_value = _response("[Translation omitted: explicit content.]")
+        client_cls.return_value.call.return_value = _classified("[Translation omitted: explicit content.]")
         outcome = {}
         assert try_cloud_ai("openai", "key", "m1", "prompt", outcome=outcome) is None
         assert outcome["verdict"].outcome == REFUSED
@@ -41,19 +47,19 @@ def test_a_refusal_in_the_text_reads_as_no_answer():
 
 def test_a_good_answer_is_returned_untouched():
     with patch("worker.services.translation.LLMClient") as client_cls:
-        client_cls.return_value.complete.return_value = _response("Good morning!")
+        client_cls.return_value.call.return_value = _classified("Good morning!", finish_reason="stop")
         outcome = {}
         assert try_cloud_ai("openai", "key", "m1", "prompt", outcome=outcome) == "Good morning!"
-        assert outcome == {}
+        assert "verdict" not in outcome and outcome["call"].produced
 
 
 def test_a_transient_failure_is_not_reported_as_a_refusal():
     """The caller must still be free to retry a timeout on the same model."""
     with patch("worker.services.translation.LLMClient") as client_cls:
-        client_cls.return_value.complete.return_value = None
+        client_cls.return_value.call.return_value = CallOutcome(OPERATIONAL, cause="deadline", dispatched=True)
         outcome = {}
         assert try_cloud_ai("openai", "key", "m1", "prompt", outcome=outcome) is None
-        assert outcome == {}
+        assert "verdict" not in outcome and outcome["call"].cause == "deadline"
 
 
 @patch("worker.services.translation.try_cloud_ai")

@@ -485,7 +485,6 @@ def process_translation(job_data):
             for r in still_failed_regions:
                 rid = r["id"]
                 text = r["text"]
-                lang = r["detectedLanguage"]
 
                 translated = translate_text(
                     text,
@@ -508,7 +507,7 @@ def process_translation(job_data):
                         "tone": "",
                     }
                 else:
-                    logger.warning(f"{req_prefix}Giving up on '{text}' after 3 attempts.")
+                    logger.warning(f"{req_prefix}Giving up on region {rid} after 3 attempts.")
                     # Keep the reason the earlier pass established. A refused region reaches here
                     # with nothing to show, and filing that as "unavailable" would re-queue the
                     # whole job -- the exact cost this routing exists to remove.
@@ -536,8 +535,6 @@ def process_translation(job_data):
     translations = []
     for r in unmatched_regions:
         rid = r["id"]
-        text = r["text"]
-        lang = r["detectedLanguage"]
 
         translated = resolved_translations.get(rid)
 
@@ -573,7 +570,10 @@ def process_translation(job_data):
                 "confidence": translation_score,
             }
         )
-        logger.info(f"{req_prefix}Final: '{text}' ({lang}) -> '{translated_text}' (failed={translated_text is None})")
+        logger.info(
+            f"{req_prefix}Region {rid}: failed={translated_text is None} "
+            f"reason={failure_reasons.get(rid) if translated_text is None else '-'}"
+        )
 
     # Check if all translations failed
     failed_count = sum(1 for t in translations if t.get("translationFailed"))
