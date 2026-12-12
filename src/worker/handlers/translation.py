@@ -388,7 +388,8 @@ def process_translation(job_data):
             )
         logger.warning(
             f"{req_prefix}No region produced a translation ({failed_count} of {len(translations)}), "
-            "all rejected on content — reporting to the backend as a warning"
+            "none worth re-asking (a content verdict, or a reply lost after sending) — reporting to the "
+            "backend as a warning"
         )
 
     callback_payload = {
@@ -419,6 +420,9 @@ def process_translation(job_data):
             outcomes["translated"] += 1
         else:
             reason = failure_reasons.get(entry["regionId"]) or "unavailable"
+            if reason == "delivery_uncertain":
+                # Operational, like "unavailable"; the A/B table has no column of its own for it.
+                reason = "unavailable"
             outcomes[reason if reason in outcomes else "rejected"] += 1
     callback_payload["refusalAb"] = {
         "channel": "on" if refusal_fields else "off",

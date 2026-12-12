@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
+import urllib3
 
 from worker import provider_config
 from worker.services import llm_client
@@ -655,17 +656,47 @@ def test_5xx_recovers_when_a_retry_succeeds(mock_post, no_retry_sleep):
 @pytest.mark.parametrize(
     "exc",
     [
-        requests.exceptions.Timeout("read timed out"),
+        requests.exceptions.ConnectTimeout("connect timed out"),
+        # What requests raises when no connection opened: MaxRetryError around the reason.
+        requests.exceptions.ConnectionError(
+            urllib3.exceptions.MaxRetryError(MagicMock(), "/", urllib3.exceptions.NewConnectionError(MagicMock(), "no"))
+        ),
         requests.exceptions.ConnectionError("connection refused"),
     ],
 )
 @patch("worker.services.llm_client.requests.post")
-def test_network_errors_are_transient_and_retried(mock_post, no_retry_sleep, exc):
+def test_a_request_that_never_left_is_transient_and_retried(mock_post, no_retry_sleep, exc):
     mock_post.side_effect = exc
 
     client = LLMClient(provider="openrouter", api_key="k", model="m")
     assert client.complete(messages=[{"role": "user", "content": "Hi"}]) is None
     assert mock_post.call_count == 3
+    assert client.last_outcome is not None and client.last_outcome.cause in ("deadline", "connection")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        requests.exceptions.ReadTimeout("read timed out"),
+        requests.exceptions.Timeout("timed out"),
+        requests.exceptions.ConnectionError(urllib3.exceptions.ProtocolError("Connection aborted.")),
+        requests.exceptions.ChunkedEncodingError("connection broken mid-reply"),
+    ],
+)
+@patch("worker.services.llm_client.requests.post")
+def test_a_reply_lost_after_sending_is_not_sent_again(mock_post, no_retry_sleep, exc):
+    """Refusal plan section 3, ambiguous delivery: the request may have run and been charged.
+
+    No provider here takes an idempotency key, so the client does not send it a second time; the
+    outcome says so, and the caller files the region for a person rather than re-queueing it.
+    """
+    mock_post.side_effect = exc
+
+    client = LLMClient(provider="openrouter", api_key="k", model="m")
+    outcome = client.call(messages=[{"role": "user", "content": "Hi"}])
+    assert mock_post.call_count == 1
+    assert outcome.kind == "operational" and outcome.cause == "delivery_uncertain"
+    assert outcome.dispatched
 
 
 # --- AUDIT-W8: the Anthropic branch got no JSON enforcement at all -------------------------------
