@@ -4,7 +4,8 @@ A manual redo goes through the refusal ladder, which calls ``translate_batch_llm
 request) and ``translate_bare`` (one region, no context). This stands in for both, records every
 request as ``(model, mode, context_str)`` and answers from a plan keyed by ``(model, mode)``.
 
-A plan value is a translation string, ``REFUSE`` (a structured refusal with ``reason``), ``TIMEOUT``
+``providers`` holds the provider of each request, in the same order. A plan value is a
+translation string, ``REFUSE`` (a structured refusal with ``reason``), ``TIMEOUT``
 or a callable ``(outcome) -> reply`` for anything else. An unplanned request times out, so a test
 that asserts the request list catches it without the ladder swallowing an exception.
 """
@@ -24,6 +25,7 @@ class RedoModels:
         self.plan = dict(plan)
         self.reason = reason
         self.calls: list[tuple[str, str, str]] = []
+        self.providers: list[str | None] = []
 
     def _answer(self, model, mode, region_ids, outcome, context_str):
         self.calls.append((model, mode, context_str))
@@ -46,12 +48,14 @@ class RedoModels:
         outcome = kwargs.get("last_outcome")
         outcome = {} if outcome is None else outcome
         self.last_batch_kwargs = kwargs
+        self.providers.append(kwargs.get("provider"))
         return self._answer(kwargs.get("llm_model"), "full", [r["id"] for r in regions], outcome, context_str)
 
     def bare(self, region_id, text, **kwargs):
         outcome = kwargs.get("outcome")
         outcome = {} if outcome is None else outcome
         self.last_bare_kwargs = kwargs
+        self.providers.append(kwargs.get("provider"))
         return self._answer(kwargs.get("model"), "bare", [region_id], outcome, "")
 
     @property

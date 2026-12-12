@@ -10,6 +10,7 @@ import pytest
 
 from tests.redo_models import REFUSE, scripted_redo
 from worker.handlers.redo import NO_ALTERNATE, process_region_redo
+from worker.services.call_outcome import OPERATIONAL, CallOutcome
 
 PAGE = {
     "id": "img-1",
@@ -141,3 +142,41 @@ def test_a_parked_provider_has_no_eligible_alternate(backend):
         process_region_redo(_job(startAtFallback=True))
     assert models.asked == []
     assert _callback(backend)["failureReason"] == NO_ALTERNATE
+
+
+def _key_rejected(model):
+    def reply(outcome):
+        outcome["call"] = CallOutcome(OPERATIONAL, cause="auth_rejected", model=model, dispatched=True)
+
+    return reply
+
+
+@pytest.fixture
+def failover_target():
+    """The configured cross-provider failover: provider Q, model X."""
+    with patch("worker.handlers.redo.resolve_fallback_target", return_value=("Q", "key", "X")) as resolve:
+        yield resolve
+
+
+@pytest.mark.parametrize("extra", [{}, {"bareContext": True}])
+def test_a_rejected_key_fails_over_to_the_authorized_provider(backend, failover_target, extra):
+    plan = {("P", "full"): _key_rejected("P"), ("P", "bare"): _key_rejected("P"), ("X", "full"): "Filler line."}
+    with scripted_redo(plan) as models:
+        process_region_redo(_job(**extra))
+    assert models.asked[-1] == ("X", "full")
+    assert models.providers[-1] == "Q"
+    assert _callback(backend)["translatedText"] == "Filler line."
+
+
+def test_another_model_redo_does_not_cross_providers(backend, failover_target):
+    with scripted_redo({("F", "full"): _key_rejected("F")}) as models:
+        process_region_redo(_job(startAtFallback=True))
+    assert models.asked == [("F", "full")]
+    assert _callback(backend)["failureReason"] == "unavailable"
+
+
+def test_no_failover_with_fallbacks_off(backend, failover_target):
+    with scripted_redo({("P", "full"): _key_rejected("P")}) as models:
+        process_region_redo(_job(useFallbackModels=False))
+    assert models.asked == [("P", "full")]
+    assert _callback(backend)["failureReason"] == "unavailable"

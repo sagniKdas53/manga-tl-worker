@@ -104,6 +104,10 @@ def redo_translation(job_data, image_info, region, request_id):
       on its decline that same alternate bare. With ``bareContext`` too: one bare request to it.
       With no eligible alternate, nothing is asked: the result says ``no_alternate``.
 
+    With fallbacks on, a default or bare redo whose pinned key is rejected or parked takes the
+    authorized cross-provider failover, as the page translation does. ``startAtFallback`` never
+    crosses: the alternate it names is the one model that redo may use.
+
     Returns ``(state, metrics)``: the region's ladder state (None when nothing could be asked) and
     the ladder's record.
     """
@@ -147,6 +151,14 @@ def redo_translation(job_data, image_info, region, request_id):
     ordinary = [] if (bare or start_at_fallback) else ordinary_alternates(job_data, provider, first, fallback_target)
     context_str = "" if bare else (page_context_for_region(image_info, region["id"]) or "")
 
+    def credential_failover():
+        """The authorized cross-provider failover, as the page handler has it: asked only once the
+        pinned key was rejected or is parked. A redo that names its alternate does not cross."""
+        target = resolve_fallback_target(provider, primary, TL_CONFIG.resolve_key(provider), use_fallback, req_prefix)
+        if target and target[0] != provider:
+            return (target[0], target[2])
+        return None
+
     def call_batch(regions, model, outcome):
         return translate_batch_llm(
             regions,
@@ -187,7 +199,7 @@ def redo_translation(job_data, image_info, region, request_id):
             use_fallback_models=use_fallback,
             refusal_alternates=alternates,
             ordinary=ordinary,
-            credential_failover=None,
+            credential_failover=credential_failover if use_fallback and not start_at_fallback else None,
             response_schema=schema,
             context_str=context_str,
             source_lang=source_lang,
