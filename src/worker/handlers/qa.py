@@ -56,18 +56,41 @@ logger = logging.getLogger(__name__)
 # before the chain moved on. This caps one model's whole turn, retries included.
 QA_VLM_MODEL_DEADLINE_S = float(os.environ.get("QA_VLM_MODEL_DEADLINE_S", "55"))
 
-# Refusal plan §6: abandoned calls still hold a thread each until their own HTTP timeouts end them.
-# At most this many may be outstanding across the worker; past it a deadline-bound call is skipped
-# (reason ``late_backlog``) instead of starting another thread, so one slow endpoint cannot use up
-# the worker's capacity.
+# Refusal plan §6: an abandoned call still holds a thread until its own HTTP timeouts end it. Each
+# deadline-bound call reserves a slot before it starts and gives it back when its thread finishes,
+# on time or not. A job runs one vision call at a time, so the jobs' own calls need at most
+# MAX_CONCURRENT_JOBS slots; QA_LATE_CALLS_MAX more are room for calls past their deadline. With
+# every slot taken, the next call is skipped (reason ``late_backlog``) instead of starting another
+# thread, so one slow endpoint cannot use up the worker's capacity.
 QA_LATE_CALLS_MAX = max(1, int(os.environ.get("QA_LATE_CALLS_MAX", "4")))
+# The same setting worker.concurrency reads (not imported: that module imports the job runner).
+MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("CONCURRENT_JOBS", os.environ.get("CONCURRENT_WORKERS", "5"))))
 _LATE_LOCK = threading.Lock()
-_late_outstanding = 0
+_calls_in_flight = 0
 
 
-def late_calls_outstanding() -> int:
+def _call_capacity() -> int:
+    return MAX_CONCURRENT_JOBS + QA_LATE_CALLS_MAX
+
+
+def calls_in_flight() -> int:
     with _LATE_LOCK:
-        return _late_outstanding
+        return _calls_in_flight
+
+
+def _reserve_call_slot() -> bool:
+    global _calls_in_flight
+    with _LATE_LOCK:
+        if _calls_in_flight >= _call_capacity():
+            return False
+        _calls_in_flight += 1
+        return True
+
+
+def _release_call_slot(_future=None) -> None:
+    global _calls_in_flight
+    with _LATE_LOCK:
+        _calls_in_flight = max(0, _calls_in_flight - 1)
 
 
 def _rate_limited_now(provider) -> bool:
@@ -91,11 +114,13 @@ def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
     would still take it after the deadline, so local models run without one.
 
     ``outcome``, when given, gets ``"deadline": True`` for a call abandoned at the deadline, or
-    ``"late_backlog": True`` for one not started because too many abandoned calls are still running.
+    ``"late_backlog": True`` for one not started because every call slot is taken.
     """
-    global _late_outstanding
-    if late_calls_outstanding() >= QA_LATE_CALLS_MAX:
-        logger.warning(f"[QA] VLM '{label}' skipped: {QA_LATE_CALLS_MAX} calls past their deadline are still running")
+    if not _reserve_call_slot():
+        logger.warning(
+            f"[QA] VLM '{label}' skipped: all {_call_capacity()} call slots are taken "
+            f"(calls past their deadline are still running)"
+        )
         if outcome is not None:
             outcome["late_backlog"] = True
         return None
@@ -103,13 +128,18 @@ def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
     scope = CallScope(target_from_attempt(), label=label)
     start = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qa-vlm")
-    future = pool.submit(contextvars.copy_context().run, run_in_scope, scope, fn, *args)
+    try:
+        future = pool.submit(contextvars.copy_context().run, run_in_scope, scope, fn, *args)
+    except BaseException:
+        _release_call_slot()
+        pool.shutdown(wait=False)
+        raise
+    # The slot is held for as long as the thread runs, whether or not the deadline passes first.
+    future.add_done_callback(_release_call_slot)
     try:
         reply = future.result(timeout=deadline)
     except FutureTimeout:
         abandon(scope)
-        with _LATE_LOCK:
-            _late_outstanding += 1
         logger.warning(f"[QA] VLM '{label}' gave no answer within {deadline:.0f}s; moving on to the next model")
         future.add_done_callback(lambda _f: _late_call_done(label, start, scope))
         if outcome is not None:
@@ -129,9 +159,6 @@ def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
 
 
 def _late_call_done(label, start, scope):
-    global _late_outstanding
-    with _LATE_LOCK:
-        _late_outstanding = max(0, _late_outstanding - 1)
     _log_late_vlm_call(label, start, scope)
 
 

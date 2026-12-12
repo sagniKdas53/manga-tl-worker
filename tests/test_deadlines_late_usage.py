@@ -277,7 +277,7 @@ def test_the_issuing_attempt_names_the_target():
 def no_backlog(monkeypatch):
     import worker.handlers.qa as qa
 
-    monkeypatch.setattr(qa, "_late_outstanding", 0)
+    monkeypatch.setattr(qa, "_calls_in_flight", 0)
     return qa
 
 
@@ -310,9 +310,9 @@ def test_a_late_call_never_applies_its_reply_and_reports_its_usage_late(no_backl
             patch("worker.services.late_usage.deliver_late") as late,
         ):
             assert qa._ask_vlm_with_deadline("m/vlm", slow, outcome=outcome, provider="openrouter") is None
-            assert qa.late_calls_outstanding() == 1
+            assert qa.calls_in_flight() == 1, "the abandoned call still holds its slot"
             release.set()
-            assert _wait_for(lambda: late.called and qa.late_calls_outstanding() == 0)
+            assert _wait_for(lambda: late.called and qa.calls_in_flight() == 0)
     finally:
         current_attempt.reset(token)
     assert outcome == {"deadline": True}
@@ -324,7 +324,7 @@ def test_a_late_call_never_applies_its_reply_and_reports_its_usage_late(no_backl
 
 def test_too_many_abandoned_calls_skip_the_next_one(no_backlog, monkeypatch):
     qa = no_backlog
-    monkeypatch.setattr(qa, "_late_outstanding", qa.QA_LATE_CALLS_MAX)
+    monkeypatch.setattr(qa, "_calls_in_flight", qa._call_capacity())
     fn = MagicMock(return_value="reply")
     outcome = {}
     assert qa._ask_vlm_with_deadline("m/vlm", fn, outcome=outcome, provider="openrouter") is None
@@ -333,6 +333,42 @@ def test_too_many_abandoned_calls_skip_the_next_one(no_backlog, monkeypatch):
     from worker.services.qa_coverage import reason_code
 
     assert reason_code(outcome, answered=0, left=1) == "late_backlog"
+
+
+def test_concurrent_slow_calls_never_exceed_the_slot_capacity(no_backlog, monkeypatch):
+    """Codex review on worker#132: slots are reserved before a call starts, not when it times out,
+    so concurrent jobs cannot all pass the check and leave more calls running than allowed."""
+    qa = no_backlog
+    monkeypatch.setattr(qa, "MAX_CONCURRENT_JOBS", 1)
+    monkeypatch.setattr(qa, "QA_LATE_CALLS_MAX", 1)
+    release = threading.Event()
+    started = []
+
+    def slow():
+        started.append(1)
+        release.wait(5)
+
+    outcomes = [{} for _ in range(5)]
+    with patch.object(qa, "QA_VLM_MODEL_DEADLINE_S", 0.2):
+        threads = [
+            threading.Thread(target=qa._ask_vlm_with_deadline, args=("m/vlm", slow), kwargs={"outcome": o})
+            for o in outcomes
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        assert len(started) == 2
+        assert qa.calls_in_flight() == 2
+        assert sum(1 for o in outcomes if o.get("late_backlog")) == 3
+    release.set()
+    assert _wait_for(lambda: qa.calls_in_flight() == 0)
+
+
+def test_a_timely_call_gives_its_slot_back(no_backlog):
+    qa = no_backlog
+    assert qa._ask_vlm_with_deadline("m/vlm", lambda: "reply", provider="openrouter") == "reply"
+    assert _wait_for(lambda: qa.calls_in_flight() == 0)
 
 
 def test_a_miss_counts_toward_the_adaptive_deadline_but_not_while_rate_limited(no_backlog, adaptive):
@@ -354,7 +390,7 @@ def test_a_miss_counts_toward_the_adaptive_deadline_but_not_while_rate_limited(n
             PROVIDER_COOLDOWNS.pop("openrouter", None)
         assert miss.call_count == 1, "a 429 cooldown is not the model being slow"
     release.set()
-    assert _wait_for(lambda: qa.late_calls_outstanding() == 0)
+    assert _wait_for(lambda: qa.calls_in_flight() == 0)
 
 
 def test_a_timely_reply_uses_the_models_deadline_and_resets_its_streak(no_backlog, monkeypatch):
