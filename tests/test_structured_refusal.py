@@ -227,16 +227,18 @@ def test_the_prompt_follows_the_schema():
     assert not tl.asks_for_refusals(None)
 
 
-def test_both_batch_call_sites_use_the_jobs_own_setting():
-    """Pinned by source: the call sites sit inside nested closures a unit test cannot reach without
-    standing up the whole page pipeline. A call that ignored the job's setting would quietly send
-    the wrong schema."""
+def test_every_translation_call_site_uses_the_jobs_own_setting():
+    """Pinned by source: the contextual and bare call sites sit inside closures a unit test cannot
+    reach without standing up the whole page pipeline. A call that ignored the job's setting would
+    quietly send the wrong schema."""
     import inspect
 
     import worker.handlers.translation as handler
 
     src = inspect.getsource(handler)
-    assert src.count("translation_schema(refusal_fields),") == 2
+    assert src.count("schema = translation_schema(refusal_fields)") == 1
+    assert src.count("                schema,\n") == 1, "the contextual batch call"
+    assert src.count("response_schema=schema,") == 2, "the Settings snapshot and the bare call"
     assert 'refusal_fields = bool(job_data.get("refusalFields"))' in src
     assert "TL_STRUCTURED_REFUSAL" not in src and "TL_REFUSAL_CHANNEL" not in src
 

@@ -37,6 +37,7 @@ def pipeline():
     """Wire the handler up with a single region and a controllable model."""
     with (
         patch("worker.services.translation.try_cloud_ai") as cloud,
+        patch("worker.handlers.translation.translate_bare", return_value=None) as bare,
         patch("worker.handlers.translation.requests.get") as get,
         patch("worker.handlers.translation.requests.post") as post,
         patch("worker.config.TL_CONFIG") as tl,
@@ -55,6 +56,8 @@ def pipeline():
         # A real job starts with clean refusal counts (rq_tasks resets them); calling the handler
         # directly does not, so one test's refusals would otherwise show up in the next.
         reset_refusal_counts()
+        # The bare rung goes through its own call; tests that care reach it as ``cloud.bare``.
+        cloud.bare = bare
         yield cloud, post
 
 
@@ -117,13 +120,13 @@ def test_a_page_refused_whole_is_reported_not_re_queued(pipeline, use_fallback):
     assert entry["failureReason"] == "refused"
 
 
-def test_a_page_refused_then_timed_out_is_still_re_queued(pipeline):
-    """The pinned model refused, but the model after it only failed to answer -- a timeout, a 429.
-    That page is not refused: another attempt could reach the second model, so it re-queues."""
-    from worker import config
+def test_a_page_refused_then_timed_out_stays_refused(pipeline):
+    """The pinned model declined; the refusal alternate only failed to answer -- a timeout, a 429.
 
+    An operational failure is not another decline and cannot erase the earlier one: the region is
+    reported as refused rather than re-queued, which would only run the same decline again.
+    """
     cloud, post = pipeline
-    config.TL_CONFIG.llm_model_list = ["m2"]
 
     def call(_provider, _key, model, *_args, outcome=None, **_kwargs):
         if model == "m1" and outcome is not None:
@@ -131,9 +134,13 @@ def test_a_page_refused_then_timed_out_is_still_re_queued(pipeline):
         return None
 
     cloud.side_effect = call
-    with pytest.raises(RuntimeError, match="retrying"):
-        process_translation({"imageId": "image-uuid-1", "jobId": "job-1", "useFallbackModels": True})
-    assert not post.called
+    process_translation(
+        {"imageId": "image-uuid-1", "jobId": "job-1", "useFallbackModels": True, "tlRefusalFallbackModels": ["m2"]}
+    )
+    assert [c.args[2] for c in cloud.call_args_list] == ["m1", "m2"]
+    entry = post.call_args[1]["json"]["translations"][0]
+    assert entry["translationFailed"] is True
+    assert entry["failureReason"] == "refused"
 
 
 def test_an_unreadable_item_is_not_re_queued_either(pipeline):
@@ -179,7 +186,14 @@ def test_every_run_reports_its_refusal_ab_record(pipeline):
     assert (record["tlProvider"], record["tlModel"]) == ("openrouter", "m1")
     assert record["responseFormat"] == "loose"
     assert record["regions"] == 1
-    assert record["outcomes"] == {"translated": 1, "refused": 0, "unreadable": 0, "unavailable": 0, "rejected": 0}
+    assert record["outcomes"] == {
+        "translated": 1,
+        "refused": 0,
+        "unreadable": 0,
+        "unavailable": 0,
+        "rejected": 0,
+        "provider_blocked": 0,
+    }
     assert record["refusals"] == []
 
 

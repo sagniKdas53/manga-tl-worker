@@ -169,6 +169,7 @@ def test_translation_chunks_honor_cloud_concurrency(
     import concurrent.futures
 
     import worker.handlers.translation as translation_module
+    import worker.services.translation_recovery as recovery_module
 
     monkeypatch.setattr(translation_module, "CLOUD_CONCURRENCY", 3)
     seen_max_workers = []
@@ -179,7 +180,7 @@ def test_translation_chunks_honor_cloud_concurrency(
             seen_max_workers.append(max_workers)
             super().__init__(max_workers, *args, **kwargs)
 
-    monkeypatch.setattr(translation_module.concurrent.futures, "ThreadPoolExecutor", SpyExecutor)
+    monkeypatch.setattr(recovery_module.concurrent.futures, "ThreadPoolExecutor", SpyExecutor)
 
     mock_tl_config.provider = "openrouter"
     mock_tl_config.resolve_key.return_value = "fake-openrouter-key"
@@ -496,73 +497,6 @@ def test_process_translation_local_fallback(mock_tl_config, mock_post, mock_get,
     assert payload["translations"][0]["translatedText"] == "Hello"
 
 
-@patch("worker.services.translation.try_local_ai")
-@patch("worker.services.translation.try_cloud_ai")
-@patch("worker.handlers.translation.translate_text")
-@patch("worker.handlers.translation.requests.get")
-@patch("worker.handlers.translation.requests.post")
-@patch("worker.config.TL_CONFIG")
-def test_process_translation_retry_individual_fallback(
-    mock_tl_config,
-    mock_post,
-    mock_get,
-    mock_translate_text,
-    mock_try_cloud_ai,
-    mock_try_local_ai,
-):
-    mock_tl_config.provider = "gemini"
-    mock_tl_config.resolve_key.return_value = "fake-gemini-key"
-    mock_tl_config.llm_model = "gemini-1.5-pro"
-
-    mock_image_info = {
-        "id": "image-uuid-1",
-        "ocrRegions": [
-            {
-                "id": "region-uuid-1",
-                "text": "こんにちは",
-                "detectedLanguage": "ja",
-                "confidence": 0.9,
-                "width": 100,
-                "height": 100,
-                "bubbleReadingOrder": 1,
-                "regionType": "speech",
-                "user_override": "replace",
-            }
-        ],
-        "conversations": [],
-    }
-    mock_get_res = MagicMock()
-    mock_get_res.status_code = 200
-    mock_get_res.json.return_value = mock_image_info
-    mock_get.return_value = mock_get_res
-
-    # Force batch translation to fail (return None or empty)
-    mock_try_cloud_ai.return_value = None
-    mock_try_local_ai.return_value = None
-
-    # Individual retry fallback returns translation
-    mock_translate_text.return_value = "Hello"
-
-    mock_post_res = MagicMock()
-    mock_post_res.status_code = 200
-    mock_post.return_value = mock_post_res
-
-    job_data = {
-        "imageId": "image-uuid-1",
-        "sourceLanguage": "ja",
-        "targetLanguage": "en",
-    }
-    process_translation(job_data)
-
-    # Verifies both retry and individual fallback were triggered
-    assert mock_try_cloud_ai.call_count > 0
-    mock_translate_text.assert_called_once()
-    mock_post.assert_called_once()
-    payload = mock_post.call_args[1]["json"]
-    assert payload["translations"][0]["translatedText"] == "Hello"
-    assert payload["translations"][0]["translationNotes"] == "Individual translation fallback"
-
-
 def _image_info_one_region():
     return {
         "id": "image-uuid-1",
@@ -733,9 +667,9 @@ def _echoed_batch_reply():
     )
 
 
+@patch("worker.handlers.translation.translate_bare", side_effect=lambda *a, **k: _echoed_batch_reply())
 @patch("worker.services.translation.try_local_ai")
 @patch("worker.services.translation.try_cloud_ai")
-@patch("worker.handlers.translation.translate_text")
 @patch("worker.handlers.translation.requests.get")
 @patch("worker.handlers.translation.requests.post")
 @patch("worker.config.TL_CONFIG")
@@ -743,9 +677,9 @@ def test_a_page_whose_text_is_rejected_finishes_instead_of_raising(
     mock_tl_config,
     mock_post,
     mock_get,
-    mock_translate_text,
     mock_try_cloud_ai,
     mock_try_local_ai,
+    mock_translate_bare,
 ):
     """AUDIT-B13, the case it is actually about.
 
@@ -766,7 +700,6 @@ def test_a_page_whose_text_is_rejected_finishes_instead_of_raising(
     # Answers arrive at every tier; none of them is a translation.
     mock_try_cloud_ai.return_value = _echoed_batch_reply()
     mock_try_local_ai.return_value = _echoed_batch_reply()
-    mock_translate_text.return_value = "こんにちは"
 
     mock_post_res = MagicMock()
     mock_post_res.status_code = 200
@@ -789,7 +722,6 @@ def test_a_page_whose_text_is_rejected_finishes_instead_of_raising(
 
 @patch("worker.services.translation.try_local_ai")
 @patch("worker.services.translation.try_cloud_ai")
-@patch("worker.handlers.translation.translate_text")
 @patch("worker.handlers.translation.requests.get")
 @patch("worker.handlers.translation.requests.post")
 @patch("worker.config.TL_CONFIG")
@@ -797,7 +729,6 @@ def test_a_page_that_got_no_answer_at_all_still_raises_for_retry(
     mock_tl_config,
     mock_post,
     mock_get,
-    mock_translate_text,
     mock_try_cloud_ai,
     mock_try_local_ai,
 ):
@@ -824,7 +755,6 @@ def test_a_page_that_got_no_answer_at_all_still_raises_for_retry(
     # No answer at any tier.
     mock_try_cloud_ai.return_value = None
     mock_try_local_ai.return_value = None
-    mock_translate_text.return_value = None
 
     mock_post_res = MagicMock()
     mock_post_res.status_code = 200
@@ -914,8 +844,23 @@ def test_unreviewed_dialogue_and_sfx_reach_translation_callback(
 
 
 @patch("worker.utils.rate_limit.get_job_costs", return_value=[])
-@patch("worker.handlers.translation.translate_text", return_value="Hello")
-@patch("worker.handlers.translation.translate_batch_llm", return_value=None)
+@patch(
+    "worker.handlers.translation.translate_batch_llm",
+    return_value=json.dumps(
+        {
+            "translations": [
+                {
+                    "id": "review-dialogue",
+                    "translation": "Hello",
+                    "translationNotes": "",
+                    "emotion": "neutral",
+                    "tone": "polite",
+                    "translationScore": 0.9,
+                }
+            ]
+        }
+    ),
+)
 @patch("worker.handlers.translation.requests.get")
 @patch("worker.handlers.translation.requests.post")
 @patch("worker.handlers.translation.TL_CONFIG")
@@ -924,7 +869,6 @@ def test_explicit_preserve_never_reaches_translation_retry_or_fallback(
     mock_post,
     mock_get,
     mock_translate_batch,
-    mock_translate_text,
     _mock_get_job_costs,
 ):
     mock_tl_config.provider = "gemini"
@@ -960,11 +904,9 @@ def test_explicit_preserve_never_reaches_translation_retry_or_fallback(
 
     process_translation({"imageId": "image-uuid-1", "sourceLanguage": "ja", "targetLanguage": "en"})
 
-    assert mock_translate_batch.call_count == 2, "one target gets one batch retry"
-    for call in mock_translate_batch.call_args_list:
-        assert [region["id"] for region in call.args[0]] == ["review-dialogue"]
-    mock_translate_text.assert_called_once()
-    assert mock_translate_text.call_args.args[0] == "こんにちは"
+    # Only the unpreserved region is ever asked about, once.
+    assert mock_translate_batch.call_count == 1
+    assert [region["id"] for region in mock_translate_batch.call_args.args[0]] == ["review-dialogue"]
     payload = mock_post.call_args.kwargs["json"]
     assert [translation["regionId"] for translation in payload["translations"]] == ["review-dialogue"]
     assert [entry["regionId"] for entry in payload["policy"]["skipped"]] == ["preserved-sfx"]

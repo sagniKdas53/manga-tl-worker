@@ -1,3 +1,4 @@
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,12 +14,13 @@ def _run(regions):
         patch("worker.handlers.translation.requests.post") as post,
         patch("worker.handlers.translation.should_translate_region", return_value=True),
         patch("worker.handlers.translation.chunk_regions_by_conversation", side_effect=lambda rs, *_: [rs]),
-        patch("worker.handlers.translation.translate_batch_llm", return_value={}) as provider,
         patch(
-            "worker.handlers.translation.parse_and_validate_batch",
-            side_effect=lambda _raw, batch, *_a, **_k: {r["id"]: {"translatedText": "Text"} for r in batch},
-        ),
-        patch("worker.handlers.translation.is_valid_translation", return_value=True),
+            "worker.handlers.translation.translate_batch_llm",
+            side_effect=lambda batch, *_a, **_k: json.dumps(
+                {"translations": [{"id": r["id"], "translation": "Text"} for r in batch]}
+            ),
+        ) as provider,
+        patch("worker.services.translation.is_valid_translation", return_value=True),
     ):
         process_translation({"imageId": "image", "pageId": "page"})
     return post.call_args.kwargs["json"], provider
@@ -66,12 +68,13 @@ def test_an_unusable_ocr_target_is_listed_as_skipped_not_sent_as_its_own_transla
             patch("worker.handlers.translation.requests.get", return_value=response),
             patch("worker.handlers.translation.requests.post") as post,
             patch("worker.handlers.translation.chunk_regions_by_conversation", side_effect=lambda rs, *_: [rs]),
-            patch("worker.handlers.translation.translate_batch_llm", return_value={}) as provider,
             patch(
-                "worker.handlers.translation.parse_and_validate_batch",
-                side_effect=lambda _raw, batch, *_a, **_k: {r["id"]: {"translatedText": "Text"} for r in batch},
-            ),
-            patch("worker.handlers.translation.is_valid_translation", return_value=True),
+                "worker.handlers.translation.translate_batch_llm",
+                side_effect=lambda batch, *_a, **_k: json.dumps(
+                    {"translations": [{"id": r["id"], "translation": "Text"} for r in batch]}
+                ),
+            ) as provider,
+            patch("worker.services.translation.is_valid_translation", return_value=True),
         ):
             process_translation({"imageId": "image", "pageId": "page"})
     payload = post.call_args.kwargs["json"]
