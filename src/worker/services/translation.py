@@ -1024,51 +1024,10 @@ def translate_text(
     return None
 
 
-def _batch_rungs(provider, user_model, use_fallback_models):
-    """Models between the pinned one and the configured fallback, all on the pinned provider."""
-    if not use_fallback_models:
-        return []
-    from worker.config import TL_CONFIG
-
-    if TL_CONFIG.provider != provider:
-        return []
-    seen = {user_model}
-    rungs = []
-    for model in getattr(TL_CONFIG, "llm_model_list", []) or []:
-        if model and model not in seen:
-            seen.add(model)
-            rungs.append(model)
-    return rungs
-
-
-def translate_batch_llm(
-    regions,
-    context_str="",
-    response_schema=None,
-    request_id=None,
-    source_lang="ja",
-    target_lang="en",
-    provider=None,
-    llm_model=None,
-    routing_strategy=None,
-    use_fallback_models=True,
-    last_outcome=None,
-):
-    """Translate a chunk of regions in one call, walking the model rungs until one answers.
-
-    Pass a dict as ``last_outcome`` to learn *why* this returned None: it is set to
-    ``{"refused": True}`` when a model declined rather than failed. On an answer it carries
-    ``answeredBy``, the (provider, model) that gave it, so a refusal inside the answer can be
-    counted against the model that wrote it rather than the one that was pinned. The caller needs that to
-    decide whether retrying is worth anything -- the retry pass re-asks the pinned model, which
-    is precisely the model that just refused.
-    """
-    if not request_id:
-        request_id = str(uuid.uuid4())[:8]
-    req_prefix = f"[{request_id}] "
-    if last_outcome is None:
-        last_outcome = {}
-
+def build_batch_prompt(regions, context_str="", source_lang="ja", target_lang="en"):
+    """The contextual batch prompt: ``context_str`` (manifest, series and page context), then the
+    regions to answer for as ``Input``. Only the regions in ``Input`` are output targets; anything
+    the context repeats is there to be read, not translated."""
     bubbles_input = []
     for r in regions:
         entry = {
@@ -1085,13 +1044,8 @@ def translate_batch_llm(
             entry["qaFeedback"] = r.get("qaFeedback")
         bubbles_input.append(entry)
     bubbles_json = json.dumps(bubbles_input, ensure_ascii=False, indent=2)
-
-    logger.debug(f"{req_prefix}Batch Input:\n{bubbles_json}")
-    logger.info(f"{req_prefix}Prompt={PROMPT_VERSION}")
-
     src_name = LANG_MAP.get(source_lang.lower(), source_lang)
     tgt_name = LANG_MAP.get(target_lang.lower(), target_lang)
-
     prompt = f"""{context_str}These text regions appear in reading order.
 Each region has a "regionType" field indicating its category (speech/narration/sfx/caption/sign).
 Regions with the same "conversationGroup" are part of the same dialogue exchange.
@@ -1148,115 +1102,152 @@ Return ONLY valid JSON format conforming to the requested schema. No conversatio
 Input:
 {bubbles_json}
 """
+    return prompt, bubbles_json
+
+
+# The bare request contract (refusal plan section 3, "Bare means a request contract"): the exact
+# region source, the language pair, a minimal instruction and the output/refusal contract. No
+# neighbouring regions, page or chapter summary, conversation, glossary, examples, images,
+# previous translations or refusal explanations. One constructor for the automatic ladder and the
+# manual "No context" redo, so the two cannot drift.
+BARE_SYSTEM_PROMPT = """You are a translator.
+Translate the one text region you are given into the target language.
+Return ONLY valid JSON conforming to the requested schema: a "translations" array with one object
+whose "id" is the region's id and whose "translation" is your translation. No other text."""
+
+
+def bare_translation_request(region_id, text, source_lang="ja", target_lang="en", response_schema=None):
+    """(system_prompt, user_prompt, schema) for one region with no context.
+
+    The source is sent exactly as stored: not rewritten, split, encoded or paraphrased. The schema
+    is the job's own (``translation_schema(refusal_fields)``), so a bare call can still declare a
+    refusal and give its reason.
+    """
+    schema = response_schema or TRANSLATION_JSON_SCHEMA
+    src_name = LANG_MAP.get(source_lang.lower(), source_lang)
+    tgt_name = LANG_MAP.get(target_lang.lower(), target_lang)
+    system_prompt = BARE_SYSTEM_PROMPT
+    if asks_for_refusals(schema):
+        system_prompt += "\n" + STRUCTURED_REFUSAL_PROMPT + "\n" + REQUIRED_REFUSAL_FIELDS_PROMPT
+    payload = json.dumps([{"id": region_id, "text": text}], ensure_ascii=False)
+    user_prompt = f"Translate this text region from {src_name} to {tgt_name}.\n\nInput:\n{payload}\n"
+    return system_prompt, user_prompt, schema
+
+
+def _local_call(prompt, bubbles_json, response_schema, request_id, outcome):
+    """One request to the local runtime, classified like a cloud call."""
+    try:
+        content = try_local_ai(prompt, bubbles_json, response_schema, request_id=request_id)
+    except Exception as e:
+        logger.error(f"[{request_id}] Local LLM call failed: {type(e).__name__}")
+        content = None
+    if not content:
+        outcome["local"] = "no_answer"
+        return None
+    verdict = classify_structured({}, expected_json=bool(response_schema), content=content)
+    if not verdict.usable:
+        outcome["verdict"] = verdict
+        return None
+    return content
+
+
+def translate_batch_llm(
+    regions,
+    context_str="",
+    response_schema=None,
+    request_id=None,
+    source_lang="ja",
+    target_lang="en",
+    provider=None,
+    llm_model=None,
+    routing_strategy=None,
+    use_fallback_models=True,
+    last_outcome=None,
+):
+    """One contextual batch request to one model. The reply text, or None.
+
+    This used to walk every model rung on a None, so a model's decline sent the whole chunk to the
+    next ordinary model with full context, and a timeout did the same. Which model is asked next,
+    and with what context, is now the refusal ladder's decision (services/translation_recovery.py),
+    made per region from what this call came to: ``last_outcome`` receives the call's
+    :class:`CallOutcome` as ``"call"``, a ``"verdict"`` for a decline or unreadable reply, and
+    ``"answeredBy"`` on an answer. ``use_fallback_models`` is accepted for old callers and unused.
+    """
+    del use_fallback_models
+    if not request_id:
+        request_id = str(uuid.uuid4())[:8]
+    req_prefix = f"[{request_id}] "
+    if last_outcome is None:
+        last_outcome = {}
+
+    prompt, bubbles_json = build_batch_prompt(regions, context_str, source_lang, target_lang)
+    logger.info(f"{req_prefix}Prompt={PROMPT_VERSION}")
+
     from worker.config import TL_CONFIG
 
     provider = provider or TL_CONFIG.provider
-    api_key = TL_CONFIG.resolve_key(provider)
     user_model = llm_model or TL_CONFIG.llm_model
+    if provider in ("ollama", "lmstudio"):
+        res = _local_call(prompt, bubbles_json, response_schema, request_id, last_outcome)
+        if res:
+            last_outcome["answeredBy"] = (provider, user_model or "local")
+        return res
+    api_key = TL_CONFIG.resolve_key(provider)
+    if not api_key:
+        logger.error(f"{req_prefix}No API key for provider '{provider}'")
+        return None
+    res = try_cloud_ai(
+        provider,
+        api_key,
+        user_model,
+        prompt,
+        response_schema,
+        request_id=request_id,
+        routing_strategy=routing_strategy,
+        outcome=last_outcome,
+    )
+    if res:
+        last_outcome["answeredBy"] = (provider, user_model)
+    return res
 
-    # LOCAL_ONLY mode: when provider is a local runtime, skip all cloud tiers
-    local_only = provider in ("ollama", "lmstudio")
 
-    if local_only:
-        logger.info(f"{req_prefix}Batch: Trying Local LLM ({provider})...")
-        try:
-            res = try_local_ai(prompt, bubbles_json, response_schema, request_id=request_id)
-            if res:
-                return res
-        except Exception as e:
-            logger.error(f"{req_prefix}Local LLM batch translation failed: {e}")
-    else:
-        if api_key:
-            logger.info(f"{req_prefix}Batch: Trying provider '{provider}' with model '{user_model}'...")
-            pinned_outcome = {}
-            res = try_cloud_ai(
-                provider,
-                api_key,
-                user_model,
-                prompt,
-                response_schema,
-                request_id=request_id,
-                routing_strategy=routing_strategy,
-                outcome=pinned_outcome,
-            )
-            if res:
-                last_outcome["answeredBy"] = (provider, user_model)
-                return res
-            # Whether every model asked so far declined. Only then is the batch's "no answer" a
-            # refusal; a rung that timed out or was rate-limited could answer on a later attempt,
-            # so the caller must still be free to re-queue the job for it.
-            every_model_refused = pinned_outcome.get("verdict", Verdict(OK)).refused
-            if every_model_refused:
-                # Remembered for this call so the caller can skip its retry pass, which re-asks
-                # this same model -- the one thing guaranteed not to help.
-                last_outcome["refused"] = True
-                logger.warning(
-                    f"{req_prefix}Batch: model '{user_model}' refused; going to the next rung rather than re-asking it."
-                )
+def translate_bare(
+    region_id,
+    text,
+    *,
+    provider,
+    model,
+    source_lang="ja",
+    target_lang="en",
+    response_schema=None,
+    request_id=None,
+    routing_strategy=None,
+    outcome=None,
+):
+    """One bare request for one region (see :func:`bare_translation_request`). The reply, or None."""
+    if outcome is None:
+        outcome = {}
+    system_prompt, user_prompt, schema = bare_translation_request(
+        region_id, text, source_lang, target_lang, response_schema
+    )
+    if provider in ("ollama", "lmstudio"):
+        res = _local_call(system_prompt + "\n\n" + user_prompt, user_prompt, schema, request_id, outcome)
+        if res:
+            outcome["answeredBy"] = (provider, model or "local")
+        return res
+    from worker.config import TL_CONFIG
 
-            # Models to try next, all on the pinned provider. TL_LLM_MODEL_LIST was parsed into
-            # ModelConfig and only ever read by OCR, so a deployment that listed three
-            # translation models used one of them.
-            # Every (provider, model) asked so far, so the final fallback is not asked a second
-            # time when it is also one of the rungs -- after a refusal, a repeat of the same prompt
-            # to the same model is a billed call that cannot answer differently.
-            attempted = {(provider, user_model)}
-            for rung in _batch_rungs(provider, user_model, use_fallback_models):
-                attempted.add((provider, rung))
-                logger.info(f"{req_prefix}Batch: Trying rung '{rung}' on '{provider}'...")
-                rung_outcome = {}
-                res = try_cloud_ai(
-                    provider,
-                    api_key,
-                    rung,
-                    prompt,
-                    response_schema,
-                    request_id=request_id,
-                    routing_strategy=routing_strategy,
-                    outcome=rung_outcome,
-                )
-                if res:
-                    last_outcome["answeredBy"] = (provider, rung)
-                    return res
-                every_model_refused = every_model_refused and rung_outcome.get("verdict", Verdict(OK)).refused
-
-            # Last, the configured fallback target. This is the only step allowed to change
-            # provider, and only when the pinned one is parked -- never because it refused.
-            fallback = resolve_fallback_target(
-                provider, user_model, api_key, use_fallback_models, f"{req_prefix}Batch: "
-            )
-            if fallback and (fallback[0], fallback[2]) in attempted:
-                logger.info(
-                    f"{req_prefix}Batch: fallback '{fallback[2]}' was already tried as a rung; not asking it again."
-                )
-                fallback = None
-            if fallback:
-                fb_provider, fb_key, fb_model = fallback
-                logger.info(f"{req_prefix}Batch: Falling back to '{fb_provider}' with model '{fb_model}'...")
-
-                fb_outcome = {}
-                res = try_cloud_ai(
-                    fb_provider,
-                    fb_key,
-                    fb_model,
-                    prompt,
-                    response_schema,
-                    request_id=request_id,
-                    routing_strategy=routing_strategy,
-                    outcome=fb_outcome,
-                )
-                if res:
-                    last_outcome["answeredBy"] = (fb_provider, fb_model)
-                    return res
-                every_model_refused = every_model_refused and fb_outcome.get("verdict", Verdict(OK)).refused
-                logger.error(f"{req_prefix}Batch translation with fallback '{fb_provider}'/'{fb_model}' failed.")
-            else:
-                logger.info(f"{req_prefix}Batch: No fallback applied (model identical or fallback disabled).")
-            if every_model_refused:
-                # Every model asked declined: the caller files the chunk as refused, not as a
-                # provider failure worth re-queueing the whole job for.
-                last_outcome["declined"] = True
-    return None
+    api_key = TL_CONFIG.resolve_key(provider)
+    if not api_key:
+        return None
+    client = LLMClient(
+        provider=provider, api_key=api_key, model=model, request_id=request_id or "", routing_strategy=routing_strategy
+    )
+    call = client.call([{"role": "user", "content": user_prompt}], system_prompt=system_prompt, response_schema=schema)
+    res = _content_of(call, outcome, stage="bare")
+    if res:
+        outcome["answeredBy"] = (provider, model)
+    return res
 
 
 def try_local_vlm_vision(
