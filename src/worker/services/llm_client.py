@@ -97,7 +97,9 @@ def reply_lost(error: requests.exceptions.RequestException) -> bool:
     ``requests`` raises ``ConnectTimeout`` when no connection opened, and wraps urllib3's
     ``MaxRetryError`` (refused, DNS, TLS) in ``ConnectionError`` for the same: nothing was sent.
     A read timeout, or a ``ConnectionError`` carrying urllib3's ``ProtocolError`` ("Connection
-    aborted", the server hanging up mid-reply), means the request was written and its reply lost.
+    aborted", the server hanging up mid-reply) or ``ReadTimeoutError`` (headers came, then the body
+    stalled: ``requests`` raises that one as a ``ConnectionError``, not a ``ReadTimeout``), means
+    the request was written and its reply lost. The same reasons count inside a ``MaxRetryError``.
     A bare ``Timeout`` names neither, so it is treated as lost: the cheap mistake is a review
     item, the expensive one a second charge.
     """
@@ -109,7 +111,9 @@ def reply_lost(error: requests.exceptions.RequestException) -> bool:
         return True
     if isinstance(error, requests.exceptions.ConnectionError):
         cause = error.args[0] if error.args else None
-        return isinstance(cause, urllib3.exceptions.ProtocolError)
+        if isinstance(cause, urllib3.exceptions.MaxRetryError):
+            cause = cause.reason
+        return isinstance(cause, (urllib3.exceptions.ProtocolError, urllib3.exceptions.ReadTimeoutError))
     return False
 
 

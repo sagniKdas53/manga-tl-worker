@@ -680,6 +680,11 @@ def test_a_request_that_never_left_is_transient_and_retried(mock_post, no_retry_
         requests.exceptions.ReadTimeout("read timed out"),
         requests.exceptions.Timeout("timed out"),
         requests.exceptions.ConnectionError(urllib3.exceptions.ProtocolError("Connection aborted.")),
+        # Headers arrived, then the body stalled: requests wraps urllib3's read timeout this way.
+        requests.exceptions.ConnectionError(urllib3.exceptions.ReadTimeoutError(MagicMock(), "/", "read timed out")),
+        requests.exceptions.ConnectionError(
+            urllib3.exceptions.MaxRetryError(MagicMock(), "/", urllib3.exceptions.ProtocolError("Connection aborted."))
+        ),
         requests.exceptions.ChunkedEncodingError("connection broken mid-reply"),
     ],
 )
