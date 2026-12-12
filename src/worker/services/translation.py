@@ -773,7 +773,7 @@ def try_cloud_ai_vision_batch(
     return _content_of(call, stage="try_cloud_ai_vision_batch")
 
 
-def try_local_ai(prompt, text, response_schema=None, request_id=None):
+def try_local_ai(prompt, text, response_schema=None, request_id=None, model=None):
     """Run `text` through the local LLM tier.
 
     `prompt` is the caller's own instruction block and becomes the system message. It used to be
@@ -783,7 +783,8 @@ def try_local_ai(prompt, text, response_schema=None, request_id=None):
     translate and answered `{"translations": [...]}`, and `parsed.get("results")` yielded `[]`. QA
     then reported success having produced nothing, with no error and no log line.
 
-    The hardcoded prompts remain the default for any caller that passes nothing.
+    The hardcoded prompts remain the default for any caller that passes nothing. ``model`` names
+    the local model to ask; without it the deployment's ``LOCAL_LLM_MODEL``.
     """
     req_prefix = f"[{request_id}] " if request_id else ""
     enforce_rate_limit()
@@ -794,7 +795,7 @@ def try_local_ai(prompt, text, response_schema=None, request_id=None):
     # response_format bug below went unnoticed in the one place anyone would have looked.
     local_provider = os.environ.get("LOCAL_LLM_PROVIDER", os.environ.get("LLM_PROVIDER", "ollama")).lower().strip()
     local_endpoint = os.environ.get("LOCAL_LLM_ENDPOINT", os.environ.get("LLM_ENDPOINT", "")).strip()
-    model = os.environ.get("LOCAL_LLM_MODEL", "gemma4:e4b")
+    model = (model or "").strip() or os.environ.get("LOCAL_LLM_MODEL", "gemma4:e4b")
 
     if not local_endpoint:
         if local_provider == "ollama":
@@ -1134,10 +1135,15 @@ def bare_translation_request(region_id, text, source_lang="ja", target_lang="en"
     return system_prompt, user_prompt, schema
 
 
-def _local_call(prompt, bubbles_json, response_schema, request_id, outcome):
-    """One request to the local runtime, classified like a cloud call."""
+def _local_call(prompt, bubbles_json, response_schema, request_id, outcome, model=None):
+    """One request to ``model`` on the local runtime, classified like a cloud call.
+
+    The model is passed through: the ladder may have selected a refusal alternate, and asking the
+    runtime's default instead would re-ask the model that just declined while attributing the
+    answer to the alternate.
+    """
     try:
-        content = try_local_ai(prompt, bubbles_json, response_schema, request_id=request_id)
+        content = try_local_ai(prompt, bubbles_json, response_schema, request_id=request_id, model=model)
     except Exception as e:
         logger.error(f"[{request_id}] Local LLM call failed: {type(e).__name__}")
         content = None
@@ -1188,7 +1194,7 @@ def translate_batch_llm(
     provider = provider or TL_CONFIG.provider
     user_model = llm_model or TL_CONFIG.llm_model
     if provider in ("ollama", "lmstudio"):
-        res = _local_call(prompt, bubbles_json, response_schema, request_id, last_outcome)
+        res = _local_call(prompt, bubbles_json, response_schema, request_id, last_outcome, model=user_model)
         if res:
             last_outcome["answeredBy"] = (provider, user_model or "local")
         return res
@@ -1231,7 +1237,7 @@ def translate_bare(
         region_id, text, source_lang, target_lang, response_schema
     )
     if provider in ("ollama", "lmstudio"):
-        res = _local_call(system_prompt + "\n\n" + user_prompt, user_prompt, schema, request_id, outcome)
+        res = _local_call(system_prompt + "\n\n" + user_prompt, user_prompt, schema, request_id, outcome, model=model)
         if res:
             outcome["answeredBy"] = (provider, model or "local")
         return res

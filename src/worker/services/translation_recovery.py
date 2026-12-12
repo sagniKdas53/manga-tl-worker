@@ -103,7 +103,11 @@ def ordinary_alternates(job_data: dict, provider: str, primary: str, fallback_ta
     else:
         from worker.config import TL_CONFIG
 
-        values = list(getattr(TL_CONFIG, "llm_model_list", []) or [])
+        # The worker's own list names models of the worker's own provider. A job pinned to another
+        # provider must not be handed them: the request would name a model that provider does not
+        # serve, and the region would end rejected without a valid model ever being tried.
+        same_provider = str(getattr(TL_CONFIG, "provider", "") or "").strip().lower() == str(provider).strip().lower()
+        values = list(getattr(TL_CONFIG, "llm_model_list", []) or []) if same_provider else []
     if fallback_target and fallback_target[0] == provider:
         values.append(fallback_target[2])
     seen: list[str] = []
@@ -293,11 +297,19 @@ class Ladder:
             logger.warning(f"{self.prefix}Not asking {request.model[1]} again ({request.stage}); already asked")
             return request, None, None
         outcome: dict = {}
-        if request.mode == BARE:
-            (region,) = request.regions
-            reply = self.call_bare(region.region, request.model, outcome)
-        else:
-            reply = self.call_batch([r.region for r in request.regions], request.model, outcome)
+        try:
+            if request.mode == BARE:
+                (region,) = request.regions
+                reply = self.call_bare(region.region, request.model, outcome)
+            else:
+                reply = self.call_batch([r.region for r in request.regions], request.model, outcome)
+        except Exception as e:
+            # An adapter that raises (a 200 whose body is not JSON, say) is an operational failure
+            # of *this* request: its regions get no content decision, and every sibling request in
+            # the round is still settled. Re-raising here used to abort the whole ladder.
+            logger.error(f"{self.prefix}{request.stage} request to {request.model[1]} raised {type(e).__name__}")
+            outcome = {"call": CallOutcome(OPERATIONAL, cause="exception", model=request.model[1], dispatched=True)}
+            reply = None
         call = outcome.get("call")
         dispatched = call.dispatched if isinstance(call, CallOutcome) else True
         self.ledger.count(request.stage, dispatched)

@@ -378,3 +378,52 @@ def test_ordinary_alternates_skip_the_primary_and_end_with_a_same_provider_fallb
     job = {"tlModelList": ["P", "M2", "M2", "M3"]}
     assert ordinary_alternates(job, "openrouter", "P", ("openrouter", "key", "M4")) == ["M2", "M3", "M4"]
     assert ordinary_alternates(job, "openrouter", "P", ("gemini", "key", "G")) == ["M2", "M3"]
+
+
+# --- review follow-ups --------------------------------------------------------------------------
+
+
+def test_a_request_that_raises_fails_alone_and_its_siblings_still_settle():
+    """A 200 whose body is not JSON makes the client raise. That is one request's operational
+    failure, not the page's: the sibling chunk's answer is still applied."""
+    script = Script({("P", "full"): {}})
+    ordinary_batch = script.batch
+
+    def batch(regions, model, outcome):
+        if regions[0]["id"] == "A":
+            script.calls.append((model[1], "full", tuple(r["id"] for r in regions)))
+            raise ValueError("not json")
+        return ordinary_batch(regions, model, outcome)
+
+    script.batch = batch
+    chunks = [REGIONS[:2], REGIONS[2:]]
+    regions = _ladder(script, chunks=chunks).run()
+    assert {rid for rid, r in regions.items() if r.accepted is not None} == {"C", "D"}
+    assert regions["A"].failure == regions["B"].failure == "unavailable"
+
+
+def test_a_legacy_list_is_only_used_for_the_workers_own_provider():
+    with patch("worker.config.TL_CONFIG") as tl:
+        tl.provider = "openrouter"
+        tl.llm_model_list = ["vendor/model-x"]
+        assert ordinary_alternates({}, "gemini", "gemini-pro", None) == []
+        assert ordinary_alternates({}, "openrouter", "P", None) == ["vendor/model-x"]
+
+
+@pytest.mark.parametrize("bare", [False, True])
+def test_a_local_alternate_is_actually_the_model_asked(bare):
+    """With Ollama or LM Studio the selected model must reach the runtime; the runtime's default
+    would re-ask the model that declined while the answer was credited to the alternate."""
+    from worker.services import translation
+
+    reply = json.dumps({"translations": [{"id": "A", "translation": "Line A."}]})
+    with patch.object(translation, "try_local_ai", return_value=reply) as local:
+        outcome: dict = {}
+        if bare:
+            translation.translate_bare("A", "あいうえお", provider="ollama", model="local-alt", outcome=outcome)
+        else:
+            translation.translate_batch_llm(
+                [{"id": "A", "text": "あいうえお"}], provider="ollama", llm_model="local-alt", last_outcome=outcome
+            )
+    assert local.call_args.kwargs["model"] == "local-alt"
+    assert outcome["answeredBy"] == ("ollama", "local-alt")
