@@ -10,8 +10,9 @@ from worker.config import (
     backend_headers,
     redis_client,
 )
+from worker.services.job_outcome import mark_settled_by_callback
 from worker.services.layout import chunk_regions_by_conversation
-from worker.services.llm_client import response_format_for
+from worker.services.llm_client import ProviderParked, provider_park_remaining, response_format_for
 from worker.services.refusal import refusal_counts
 from worker.services.region_policy import select_region_action
 from worker.services.translation import (
@@ -25,6 +26,24 @@ from worker.services.translation import (
 from worker.services.translation_recovery import Ladder, Settings, ordinary_alternates, refusal_alternates
 
 logger = logging.getLogger(__name__)
+
+
+def _parked_for(provider, unavailable, failed_count, states) -> float:
+    """Seconds to defer this page for, or 0 to fail it the ordinary way (refusal plan §5).
+
+    Only when every failed region got no answer, and no request for any of them went out because
+    each route it had was on a provider already parked after a rejected key. A key rejected during
+    this run is not deferred: that is a new failure with a reason a person has to act on. A page
+    where some region was declined or answered is not deferred either: it has work to report.
+    """
+    if not unavailable or len(unavailable) != failed_count:
+        return 0.0
+    for rid in unavailable:
+        state = states.get(rid)
+        stages = state.stages if state is not None else []
+        if not stages or any(stage.get("result") != "operational:auth_parked" for stage in stages):
+            return 0.0
+    return provider_park_remaining(provider)
 
 
 def process_translation(job_data):
@@ -144,6 +163,7 @@ def process_translation(job_data):
     # Which model answered each region, and in which context mode: the actual responder, per
     # region. The primary is the job's own pin, never derived from the last cost row.
     answered = {}
+    ladder_states = {}
     recovery_metrics = None
     primary_model = job_data.get("tlModel") or TL_CONFIG.llm_model or ""
     refusal_list = refusal_alternates(job_data)
@@ -261,7 +281,8 @@ def process_translation(job_data):
             call_batch=call_batch,
             call_bare=call_bare,
         )
-        for rid, state in ladder.run().items():
+        ladder_states = ladder.run()
+        for rid, state in ladder_states.items():
             if state.accepted is not None:
                 resolved_translations[rid] = state.accepted
                 answered[rid] = state
@@ -355,6 +376,11 @@ def process_translation(job_data):
             for rid, reason in failure_reasons.items()
             if reason == "unavailable" and resolved_translations.get(rid) is None
         ]
+        parked_for = _parked_for(primary_provider, unavailable, failed_count, ladder_states)
+        if parked_for:
+            # §5: nothing could even be sent, because the only routes are on a provider whose key
+            # was already parked. Wait the park out without spending an attempt.
+            raise ProviderParked(primary_provider, parked_for)
         if unavailable:
             raise RuntimeError(
                 f"No region produced a translation and {len(unavailable)} of {failed_count} got no "
@@ -439,6 +465,7 @@ def process_translation(job_data):
             f"{CALLBACK_URL}/translation", json=callback_payload, headers=backend_headers(), timeout=(5, 30)
         )
         res.raise_for_status()
+        mark_settled_by_callback()
         logger.info(f"{req_prefix}Callback status code: {res.status_code}")
     except Exception as e:
         logger.error(f"{req_prefix}Failed to post callback to backend: {e}")

@@ -243,6 +243,26 @@ COOLDOWN_MAX_SECONDS = 120.0
 AUTH_FAILURE_COOLDOWN_SECONDS = 300.0
 
 
+def provider_park_remaining(provider: str | None) -> float:
+    """Seconds until a parked provider's key may be tried again; 0 when it is not parked."""
+    if not provider:
+        return 0.0
+    return max(0.0, PROVIDER_AUTH_FAILURES.get(provider.lower().strip(), 0.0) - time.time())
+
+
+class ProviderParked(Exception):
+    """Nothing in this job could run: every route it may use is on a parked provider.
+
+    Raised instead of a failure so the job is deferred until the park lapses without spending an
+    attempt (refusal plan §5). ``retry_after`` is in seconds.
+    """
+
+    def __init__(self, provider: str, retry_after: float):
+        super().__init__(f"Provider {provider} is parked after a rejected key; retrying in {retry_after:.0f}s")
+        self.provider = provider
+        self.retry_after = retry_after
+
+
 def is_provider_auth_parked(provider: str | None) -> bool:
     """True while a provider's key is known-rejected and calls to it short-circuit.
 
