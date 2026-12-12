@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -27,7 +28,10 @@ from worker.config import (
     redis_client,
 )
 from worker.provider_config import get_config_loader
+from worker.services.deadlines import deadline_for, record_miss, record_timely
 from worker.services.job_outcome import mark_settled_by_callback
+from worker.services.late_usage import CallScope, abandon, run_in_scope, target_from_attempt
+from worker.services.llm_client import PROVIDER_COOLDOWNS, provider_park_remaining
 from worker.services.qa_coverage import LOCAL, fill_coverage
 from worker.services.refusal import (
     agreeing_outputs,
@@ -52,49 +56,91 @@ logger = logging.getLogger(__name__)
 # before the chain moved on. This caps one model's whole turn, retries included.
 QA_VLM_MODEL_DEADLINE_S = float(os.environ.get("QA_VLM_MODEL_DEADLINE_S", "55"))
 
+# Refusal plan §6: abandoned calls still hold a thread each until their own HTTP timeouts end them.
+# At most this many may be outstanding across the worker; past it a deadline-bound call is skipped
+# (reason ``late_backlog``) instead of starting another thread, so one slow endpoint cannot use up
+# the worker's capacity.
+QA_LATE_CALLS_MAX = max(1, int(os.environ.get("QA_LATE_CALLS_MAX", "4")))
+_LATE_LOCK = threading.Lock()
+_late_outstanding = 0
 
-def _ask_vlm_with_deadline(label, fn, *args, outcome=None):
-    """Run one vision QA call, giving up on it after QA_VLM_MODEL_DEADLINE_S.
 
-    The call runs in its own thread, in a copy of this job's context so its cost still lands on
-    this job. Python can't stop a thread, so a call that misses the deadline is abandoned, not
-    cancelled: it finishes on its own (bounded by the per-request timeouts) and its reply is
-    dropped. The next model in the chain starts straight away.
+def late_calls_outstanding() -> int:
+    with _LATE_LOCK:
+        return _late_outstanding
+
+
+def _rate_limited_now(provider) -> bool:
+    """A 429 cooldown or a parked key on the provider: a miss then is not the model being slow."""
+    if not provider:
+        return False
+    return PROVIDER_COOLDOWNS.get(provider, 0.0) > time.time() or provider_park_remaining(provider) > 0
+
+
+def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
+    """Run one vision QA call, giving up on it at its deadline.
+
+    The deadline is the model's own (``services/deadlines.py``: an explicit per-model override,
+    else QA_VLM_MODEL_DEADLINE_S, raised only by the opt-in adaptive rule). The call runs in its own
+    thread, in a copy of this job's context so its cost still lands on this job. Python can't stop
+    a thread, so a call that misses the deadline is abandoned, not cancelled: it finishes on its
+    own (bounded by the per-request timeouts), its reply is dropped, and its usage is reported late
+    to the backend under its call ID (``services/late_usage.py``). The next model starts at once.
 
     Only cloud calls go through here. A local call holds the local-LLM lock, and an abandoned one
     would still take it after the deadline, so local models run without one.
 
-    ``outcome``, when given, gets ``"deadline": True`` for a call abandoned at the deadline.
+    ``outcome``, when given, gets ``"deadline": True`` for a call abandoned at the deadline, or
+    ``"late_backlog": True`` for one not started because too many abandoned calls are still running.
     """
+    global _late_outstanding
+    if late_calls_outstanding() >= QA_LATE_CALLS_MAX:
+        logger.warning(f"[QA] VLM '{label}' skipped: {QA_LATE_CALLS_MAX} calls past their deadline are still running")
+        if outcome is not None:
+            outcome["late_backlog"] = True
+        return None
+    deadline = deadline_for(provider, label, QA_VLM_MODEL_DEADLINE_S)
+    scope = CallScope(target_from_attempt(), label=label)
     start = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qa-vlm")
-    future = pool.submit(contextvars.copy_context().run, fn, *args)
+    future = pool.submit(contextvars.copy_context().run, run_in_scope, scope, fn, *args)
     try:
-        reply = future.result(timeout=QA_VLM_MODEL_DEADLINE_S)
+        reply = future.result(timeout=deadline)
     except FutureTimeout:
-        logger.warning(
-            f"[QA] VLM '{label}' gave no answer within {QA_VLM_MODEL_DEADLINE_S:.0f}s; moving on to the next model"
-        )
-        future.add_done_callback(lambda _f: _log_late_vlm_call(label, start))
+        abandon(scope)
+        with _LATE_LOCK:
+            _late_outstanding += 1
+        logger.warning(f"[QA] VLM '{label}' gave no answer within {deadline:.0f}s; moving on to the next model")
+        future.add_done_callback(lambda _f: _late_call_done(label, start, scope))
         if outcome is not None:
             outcome["deadline"] = True
+        if not _rate_limited_now(provider):
+            record_miss(provider, label, deadline)
         return None
     except Exception as e:
         logger.error(f"[QA] VLM '{label}' failed after {time.monotonic() - start:.1f}s: {e}")
         return None
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    record_timely(provider, label)
     outcome = "answered" if reply else "gave no usable reply"
     logger.info(f"[QA] VLM '{label}' {outcome} in {time.monotonic() - start:.1f}s")
     return reply
 
 
-def _log_late_vlm_call(label, start):
-    # The abandoned call may still be billed. If it lands after this job has reported its usage,
-    # that cost is missing from the job's totals; this line is the only trace of it.
+def _late_call_done(label, start, scope):
+    global _late_outstanding
+    with _LATE_LOCK:
+        _late_outstanding = max(0, _late_outstanding - 1)
+    _log_late_vlm_call(label, start, scope)
+
+
+def _log_late_vlm_call(label, start, scope=None):
+    # Its reply was dropped. Its usage, if it reported any, went to the late-usage endpoint.
+    calls = ", ".join(c for c in (scope.late_calls if scope else []) if c) or "none recorded"
     logger.warning(
         f"[QA] VLM '{label}' finished {time.monotonic() - start:.1f}s after it started, past the deadline; "
-        "its reply was dropped and its cost may be missing from this job's usage report"
+        f"its reply was dropped and its usage reported late (calls: {calls})"
     )
 
 
@@ -1816,6 +1862,7 @@ def _vision_asker(
                 routing_strategy,
                 QA_VLM_JSON_SCHEMA,
                 outcome=outcome,
+                provider=provider,
             )
         if logger.isEnabledFor(logging.DEBUG) and reply:
             logger.debug(f"[QA] Raw VLM Response ({model}): {reply}")

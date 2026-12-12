@@ -38,11 +38,14 @@ def reason_code(outcome: dict, *, answered: int, left: int) -> str:
     """One code for what a rung came to.
 
     ``outcome`` is the dict the call filled in: ``"call"`` (a ``CallOutcome``), ``"deadline"`` when
-    the deadline wrapper gave up on it, ``"refused"`` when a usable-looking reply was a decline,
+    the deadline wrapper gave up on it, ``"late_backlog"`` when it was not started because too many
+    abandoned calls were still running, ``"refused"`` when a usable-looking reply was a decline,
     ``"unparseable"`` when it was not JSON, ``"no_model"`` when no model could be resolved.
     """
     if outcome.get("deadline"):
         return "deadline"
+    if outcome.get("late_backlog"):
+        return "late_backlog"
     if outcome.get("no_model"):
         return "no_model"
     if outcome.get("refused"):
