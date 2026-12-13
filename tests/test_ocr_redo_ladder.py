@@ -80,7 +80,12 @@ def test_a_redo_reads_with_the_chapters_model_and_routing(mock_post):
 def test_a_pinned_ocr_model_is_pinned_on_redo_too(mock_post):
     sent = _record(mock_post, [_reply()])
     perform_redo_ocr(b"crop", "ja", job_data={"ocrProvider": "openrouter", "ocrModel": PINNED})
-    assert sent[0]["provider"] == {"only": ["google-ai-studio"], "allow_fallbacks": False, "require_parameters": True}
+    assert sent[0]["provider"] == {
+        "only": ["google-ai-studio"],
+        "allow_fallbacks": False,
+        "order": ["google-ai-studio/flex", "google-ai-studio"],  # the redo's Lowest Cost default
+        "require_parameters": True,
+    }
 
 
 @patch("worker.services.llm_client.requests.post")
