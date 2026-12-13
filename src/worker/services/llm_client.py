@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 
 import requests
+import urllib3
 from tenacity import retry
 from tenacity.retry import retry_if_exception_type
 from tenacity.stop import stop_after_attempt
@@ -23,6 +24,7 @@ from worker.config import (
 )
 from worker.provider_config import get_config_loader, get_provider_registry
 from worker.services.call_outcome import (
+    DELIVERY_UNCERTAIN,
     OPERATIONAL,
     PROVIDER_BLOCKED,
     CallOutcome,
@@ -70,6 +72,47 @@ class PermanentAPIError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.cause = cause
+
+
+class DeliveryUncertainError(PermanentAPIError):
+    """The request went out, but its reply never came back: it may have run, and been charged.
+
+    Refusal plan section 3, "ambiguous delivery": a read timeout or a connection dropped after the
+    request was sent. No provider we call takes an idempotency key (OpenRouter documents none), so
+    sending the same request again could pay for it twice. It is not retried here, and the region
+    it was for is reported as ``delivery_uncertain`` for a person to redo, never re-queued.
+    A request that never left (no connection, a connect timeout) stays an ordinary transient error.
+    """
+
+    def __init__(self, message: str, call_id: str = ""):
+        super().__init__(message, cause=DELIVERY_UNCERTAIN)
+        self.call_id = call_id
+
+
+def reply_lost(error: requests.exceptions.RequestException) -> bool:
+    """Whether a network error came after the request was sent, so it may have run.
+
+    ``requests`` raises ``ConnectTimeout`` when no connection opened, and wraps urllib3's
+    ``MaxRetryError`` (refused, DNS, TLS) in ``ConnectionError`` for the same: nothing was sent.
+    A read timeout, or a ``ConnectionError`` carrying urllib3's ``ProtocolError`` ("Connection
+    aborted", the server hanging up mid-reply) or ``ReadTimeoutError`` (headers came, then the body
+    stalled: ``requests`` raises that one as a ``ConnectionError``, not a ``ReadTimeout``), means
+    the request was written and its reply lost. The same reasons count inside a ``MaxRetryError``.
+    A bare ``Timeout`` names neither, so it is treated as lost: the cheap mistake is a review
+    item, the expensive one a second charge.
+    """
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return False
+    if isinstance(error, requests.exceptions.Timeout):
+        return True
+    if isinstance(error, requests.exceptions.ChunkedEncodingError):
+        return True
+    if isinstance(error, requests.exceptions.ConnectionError):
+        cause = error.args[0] if error.args else None
+        if isinstance(cause, urllib3.exceptions.MaxRetryError):
+            cause = cause.reason
+        return isinstance(cause, (urllib3.exceptions.ProtocolError, urllib3.exceptions.ReadTimeoutError))
+    return False
 
 
 class ContentRefusedError(PermanentAPIError):
@@ -689,9 +732,21 @@ class LLMClient:
             call_id = new_call_id()
             try:
                 response = requests.post(self.url, headers=self.headers, json=payload, timeout=(10, 45))
-            except requests.exceptions.Timeout as e:
-                raise TransientAPIError(f"Timeout: {e}", cause="deadline") from e
-            except requests.exceptions.ConnectionError as e:
+            except (
+                requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+            ) as e:
+                if reply_lost(e):
+                    # Codes and the call ID only: the message can name the URL, never the body.
+                    logger.warning(
+                        f"{self.req_prefix}Reply lost after sending (call_id={call_id}, "
+                        f"provider={self.provider}, model={self.model}, {type(e).__name__}); it may "
+                        "have been charged, so it is not sent again"
+                    )
+                    raise DeliveryUncertainError(f"Reply lost: {type(e).__name__}", call_id=call_id) from e
+                if isinstance(e, requests.exceptions.Timeout):
+                    raise TransientAPIError(f"Timeout: {e}", cause="deadline") from e
                 raise TransientAPIError(f"Connection error: {e}", cause="connection") from e
 
             if response.status_code == 429:

@@ -381,14 +381,19 @@ def process_translation(job_data):
             # §5: nothing could even be sent, because the only routes are on a provider whose key
             # was already parked. Wait the park out without spending an attempt.
             raise ProviderParked(primary_provider, parked_for)
-        if unavailable:
+        # A re-run sends every region again, including one whose reply was lost after sending
+        # and may have been charged. With any such region, report the page instead; the user
+        # retries the stage if they choose.
+        lost = [rid for rid, reason in failure_reasons.items() if reason == "delivery_uncertain"]
+        if unavailable and not lost:
             raise RuntimeError(
                 f"No region produced a translation and {len(unavailable)} of {failed_count} got no "
                 "answer at all (provider timeout, rate limit or malformed response) — retrying"
             )
         logger.warning(
             f"{req_prefix}No region produced a translation ({failed_count} of {len(translations)}), "
-            "all rejected on content — reporting to the backend as a warning"
+            "none worth re-asking (a content verdict, or a reply lost after sending) — reporting to the "
+            f"backend as a warning ({len(unavailable)} unanswered, {len(lost)} lost after sending)"
         )
 
     callback_payload = {
@@ -419,6 +424,9 @@ def process_translation(job_data):
             outcomes["translated"] += 1
         else:
             reason = failure_reasons.get(entry["regionId"]) or "unavailable"
+            if reason == "delivery_uncertain":
+                # Operational, like "unavailable"; the A/B table has no column of its own for it.
+                reason = "unavailable"
             outcomes[reason if reason in outcomes else "rejected"] += 1
     callback_payload["refusalAb"] = {
         "channel": "on" if refusal_fields else "off",
