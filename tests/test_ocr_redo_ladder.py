@@ -89,6 +89,18 @@ def test_a_pinned_ocr_model_is_pinned_on_redo_too(mock_post):
 
 
 @patch("worker.services.llm_client.requests.post")
+def test_the_redo_asks_to_read_not_translate(mock_post):
+    from worker.services.translation import MANGA_TRANSLATION_JSON_SYSTEM_PROMPT
+
+    sent = _record(mock_post, [_reply()])
+    perform_redo_ocr(b"crop", "ja", job_data={"ocrProvider": "openrouter", "ocrModel": PINNED})
+    system = next(m["content"] for m in sent[0]["messages"] if m["role"] == "system")
+    system = system if isinstance(system, str) else " ".join(part.get("text", "") for part in system)
+    assert "OCR" in system and "never translate" in system and "Japanese" in system
+    assert MANGA_TRANSLATION_JSON_SYSTEM_PROMPT not in system
+
+
+@patch("worker.services.llm_client.requests.post")
 def test_a_failed_model_falls_back_to_the_global_ocr_model(mock_post):
     sent = _record(mock_post, [_fail(402), _reply()])
     job = {"ocrProvider": "openrouter", "ocrModel": PINNED, "useFallbackModels": True}

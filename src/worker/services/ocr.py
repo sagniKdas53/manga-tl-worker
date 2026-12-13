@@ -154,7 +154,24 @@ def _redo_prompt(qa_feedback):
     )
 
 
-def try_cloud_ocr(img_crop_bytes, provider, api_key, model, qa_feedback=None, routing_strategy=None):
+def _ocr_system_prompt(lang=None):
+    """The redo's system prompt: read the text, never translate it.
+
+    Without one, a schema'd vision call falls back to the translation JSON prompt, which asks for
+    English and would put a translation where the source text belongs.
+    """
+    from worker.services.translation import LANG_MAP
+
+    language = f" The source language is {LANG_MAP.get(lang.lower(), lang)}." if lang else ""
+    return (
+        "You are an expert manga OCR system. Read the text in the provided image crop exactly as "
+        f"written, in its original language; never translate it.{language} Return ONLY a valid JSON "
+        "object matching the schema. If the text is a sound effect (SFX), gibberish, an author "
+        "handle, or already completely in English, return an empty string for the text field."
+    )
+
+
+def try_cloud_ocr(img_crop_bytes, provider, api_key, model, qa_feedback=None, routing_strategy=None, lang=None):
     """Read one crop with a cloud VLM. ``(text, confidence)``, or None when nothing usable came back.
 
     Goes through LLMClient like every other cloud call, so a redo gets the job's routing strategy,
@@ -173,6 +190,7 @@ def try_cloud_ocr(img_crop_bytes, provider, api_key, model, qa_feedback=None, ro
         _redo_prompt(qa_feedback),
         base64_image,
         response_schema=OCR_SINGLE_SCHEMA,
+        system_prompt=_ocr_system_prompt(lang),
         routing_strategy=routing_strategy,
     )
     if not raw:
@@ -225,7 +243,9 @@ def perform_redo_ocr(img_crop_bytes, lang, qa_feedback=None, job_data=None):
                 logger.debug(
                     f"[OCR Redo] Trying Cloud AI OCR with provider '{provider}' and model '{current_model}'..."
                 )
-                result = try_cloud_ocr(img_crop_bytes, provider, api_key, current_model, qa_feedback, routing_strategy)
+                result = try_cloud_ocr(
+                    img_crop_bytes, provider, api_key, current_model, qa_feedback, routing_strategy, lang=lang
+                )
                 if result:
                     text, confidence = result
                     if text and is_valid_ocr_text(text):
