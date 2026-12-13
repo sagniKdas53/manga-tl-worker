@@ -49,12 +49,31 @@ def _status(code, body='{"error":{"message":"nope"}}'):
 # --- provider_preferences -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("strategy", ["lowest-cost", "highest-throughput", None])
-def test_a_pinned_model_goes_only_to_its_pin_whatever_the_strategy(strategy):
-    assert provider_preferences(GEMINI, strategy, has_schema=False) == {
-        "only": ["google-ai-studio"],
+@pytest.mark.parametrize(
+    ("strategy", "order"),
+    [
+        ("lowest-cost", ["google-ai-studio/flex", "google-ai-studio"]),
+        ("highest-throughput", ["google-ai-studio/priority", "google-ai-studio"]),
+        (None, None),
+    ],
+)
+def test_a_pinned_model_goes_only_to_its_pin_on_the_strategys_tier(strategy, order):
+    expected = {"only": ["google-ai-studio"], "allow_fallbacks": False}
+    if order:
+        expected["order"] = order
+    assert provider_preferences(GEMINI, strategy, has_schema=False) == expected
+
+
+def test_a_pin_that_names_a_tier_keeps_it(monkeypatch):
+    monkeypatch.setenv(provider_pins.PINS_ENV, json.dumps({GEMINI: "google-ai-studio/flex"}))
+    assert provider_preferences(GEMINI, "highest-throughput", has_schema=False) == {
+        "only": ["google-ai-studio/flex"],
         "allow_fallbacks": False,
     }
+
+
+def test_providers_without_tiers_get_no_order():
+    assert "order" not in provider_preferences("minimax/minimax-m3", "lowest-cost", has_schema=False)
 
 
 @pytest.mark.parametrize("strategy", ["lowest-cost", "highest-throughput", None])
@@ -67,7 +86,7 @@ def test_sort_and_host_filters_never_travel_with_a_pin(strategy):
 
 
 def test_a_pinned_schema_call_still_requires_every_parameter():
-    provider = provider_preferences(GEMINI, "lowest-cost", has_schema=True)
+    provider = provider_preferences(GEMINI, None, has_schema=True)
     assert provider == {"only": ["google-ai-studio"], "allow_fallbacks": False, "require_parameters": True}
     relaxed = provider_preferences(GEMINI, "lowest-cost", has_schema=True, relaxed={"require_parameters"})
     assert "require_parameters" not in relaxed and relaxed["only"] == ["google-ai-studio"]
@@ -167,7 +186,11 @@ def test_the_client_sends_the_pin_and_leaves_the_model_id_alone(mock_post):
     client = LLMClient(provider="openrouter", api_key="k", model=GEMINI, routing_strategy="lowest-cost")
     sent, _ = _sent(mock_post, client)
     assert sent[0]["model"] == GEMINI, "no :floor/:nitro suffix on a pinned model"
-    assert sent[0]["provider"] == {"only": ["google-ai-studio"], "allow_fallbacks": False}
+    assert sent[0]["provider"] == {
+        "only": ["google-ai-studio"],
+        "allow_fallbacks": False,
+        "order": ["google-ai-studio/flex", "google-ai-studio"],
+    }
 
 
 @patch("worker.services.llm_client.requests.post")
