@@ -189,17 +189,19 @@ def try_cloud_ocr(img_crop_bytes, provider, api_key, model, qa_feedback=None, ro
 def redo_ocr_ladder(provider, job_model, use_fallback_models):
     """The models a cloud OCR redo tries, in order: the same ladder as the batched OCR handler.
 
-    The job's OCR model (chapter or series override, else Settings), else OCR_VLM_MODEL, else the
-    provider's default; then, with fallback on, the global OCR model when it is on the same
-    provider and differs. The old redo walked the whole OCR model list on the global provider,
-    ignoring the chapter's model and the fallback toggle.
+    The job's OCR model (chapter or series override, else Settings), else OCR_VLM_MODEL when it is
+    on the same provider, else the provider's default; then, with fallback on, the global OCR
+    model when it is on the same provider and differs. A global model on another provider is never
+    sent: its ID means nothing there. The old redo walked the whole OCR model list on the global
+    provider, ignoring the chapter's model and the fallback toggle.
     """
     from worker.config import OCR_CONFIG
 
-    first = (job_model or OCR_CONFIG.vlm_model or DEFAULT_CLOUD_OCR_MODELS.get(provider, "")).strip()
+    same_provider = OCR_CONFIG.provider == provider
+    global_model = (OCR_CONFIG.vlm_model or "").strip() if same_provider else ""
+    first = (job_model or global_model or DEFAULT_CLOUD_OCR_MODELS.get(provider, "")).strip()
     ladder = [first]
-    global_model = (OCR_CONFIG.vlm_model or "").strip()
-    if use_fallback_models and OCR_CONFIG.provider == provider and global_model and global_model != first:
+    if use_fallback_models and global_model and global_model != first:
         ladder.append(global_model)
     return ladder
 

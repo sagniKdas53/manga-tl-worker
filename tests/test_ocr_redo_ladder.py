@@ -116,6 +116,13 @@ def test_the_ladder_matches_the_batched_ocr_handler(ocr_config):
     assert redo_ocr_ladder("openrouter", None, True) == ["google/gemini-2.5-flash"]
 
 
+def test_a_global_model_on_another_provider_is_never_sent(ocr_config):
+    # The global OCR model is an OpenRouter ID; a job on OpenAI with no model of its own gets
+    # OpenAI's default, not that ID.
+    assert ocr_config.provider == "openrouter"
+    assert redo_ocr_ladder("openai", None, True) == ["gpt-4o-mini"]
+
+
 @pytest.mark.parametrize("provider", ["openai", "openrouter", "gemini", "anthropic", "nvidia"])
 def test_every_cloud_ocr_provider_has_a_model_to_ask(ocr_config, provider):
     # With no chapter or global model, the redo still names one: LLMClient would otherwise fall
