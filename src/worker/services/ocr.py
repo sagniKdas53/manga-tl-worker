@@ -123,8 +123,10 @@ def parse_rapid_ocr_results(raw_result):
 #: The model a cloud OCR provider falls back to when neither the job nor OCR_VLM_MODEL names one.
 #: Kept identical to the batched OCR handler (handlers/ocr.py), so a redo reads with what OCR read.
 DEFAULT_CLOUD_OCR_MODELS = {
+    "openai": "gpt-4o-mini",
     "openrouter": "google/gemini-2.5-flash",
     "gemini": "gemini-1.5-flash",
+    "anthropic": "claude-3-5-sonnet-20241022",
     "nvidia": "nvidia/nemotron-nano-12b-v2-vl",
 }
 

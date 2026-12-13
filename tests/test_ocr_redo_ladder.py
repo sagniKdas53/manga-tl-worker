@@ -116,6 +116,14 @@ def test_the_ladder_matches_the_batched_ocr_handler(ocr_config):
     assert redo_ocr_ladder("openrouter", None, True) == ["google/gemini-2.5-flash"]
 
 
+@pytest.mark.parametrize("provider", ["openai", "openrouter", "gemini", "anthropic", "nvidia"])
+def test_every_cloud_ocr_provider_has_a_model_to_ask(ocr_config, provider):
+    # With no chapter or global model, the redo still names one: LLMClient would otherwise fall
+    # back to the provider's translation model.
+    ocr_config.vlm_model = ""
+    assert redo_ocr_ladder(provider, None, True)[0]
+
+
 @patch("worker.services.llm_client.requests.post")
 def test_without_job_data_the_global_ocr_settings_apply(mock_post):
     sent = _record(mock_post, [_reply()])
