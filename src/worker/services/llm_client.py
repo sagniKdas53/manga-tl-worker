@@ -760,14 +760,8 @@ class LLMClient:
 
             if response.status_code == 429:
                 cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
-                if self.pin:
-                    # The pinned key is out of quota: asking it again inside this call only spends
-                    # the cooldown. Hand the region to the app-level fallback at once instead.
-                    raise PermanentAPIError(
-                        f"Rate limited (429) on pin '{self.pin}', cooldown: {cooldown_time}s",
-                        status_code=429,
-                        cause="rate_limited",
-                    )
+                # A pinned model's 429 is retried like any other: the translation ladder has no
+                # model fallback for a rate limit, so giving up here would only fail the region.
                 raise TransientAPIError(
                     f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429, cause="rate_limited"
                 )

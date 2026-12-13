@@ -70,13 +70,15 @@ def test_a_direct_providers_429_still_pauses_the_whole_provider(mock_post):
 
 
 @patch("worker.services.llm_client.requests.post")
-def test_a_pinned_429_is_not_retried_inside_the_call(mock_post):
+def test_a_pinned_429_keeps_the_same_retry_ladder(mock_post):
+    # A pinned failure behaves like any other: the ladder has no model fallback for a 429.
     mock_post.return_value = _status(429)
     outcome = LLMClient(provider="openrouter", api_key="k", model=GEMINI).call(HI)
 
-    assert mock_post.call_count == 1, "never keep asking the same failing pin"
+    assert mock_post.call_count == 3
     assert outcome.cause == "rate_limited" and outcome.status_code == 429
     assert is_cooling_down("openrouter", GEMINI)
+    assert not is_cooling_down("openrouter", "z-ai/glm-5.3-flash"), "only the pinned model waits"
 
 
 @patch("worker.services.llm_client.requests.post")
