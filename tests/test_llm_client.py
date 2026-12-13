@@ -328,9 +328,9 @@ def test_429_exhausts_the_retry_ladder_and_installs_a_cooldown(mock_post, no_ret
 
     # stop_after_attempt(3) — three requests, then TransientAPIError surfaces and complete() -> None
     assert mock_post.call_count == 3
-    assert llm_client.PROVIDER_CONSECUTIVE_429S["openrouter"] == 3
+    assert llm_client.PROVIDER_CONSECUTIVE_429S["openrouter|m"] == 3
     # Escalation is 2**(n-1) * base, so the third 429 must have installed at least 4x the base.
-    remaining = llm_client.PROVIDER_COOLDOWNS["openrouter"] - time.time()
+    remaining = llm_client.PROVIDER_COOLDOWNS["openrouter|m"] - time.time()
     assert remaining > llm_client.COOLDOWN_BASE_SECONDS * 3
 
 
@@ -362,7 +362,7 @@ def test_429_honours_a_larger_retry_after_header(mock_post, no_retry_sleep):
     client.complete(messages=[{"role": "user", "content": "Hi"}])
 
     # 90s beats the escalated default, so the provider's own backpressure wins.
-    remaining = llm_client.PROVIDER_COOLDOWNS["openrouter"] - time.time()
+    remaining = llm_client.PROVIDER_COOLDOWNS["openrouter|m"] - time.time()
     assert 85 < remaining <= 90
 
 
@@ -821,7 +821,7 @@ def test_concurrent_429s_do_not_lose_consecutive_increments():
         for t in threads:
             t.join()
 
-        assert llm_client.PROVIDER_CONSECUTIVE_429S["openrouter"] == 24
+        assert llm_client.PROVIDER_CONSECUTIVE_429S["openrouter|m"] == 24
     finally:
         llm_client.PROVIDER_CONSECUTIVE_429S = original
         llm_client.PROVIDER_COOLDOWNS.clear()

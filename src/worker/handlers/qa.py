@@ -31,7 +31,7 @@ from worker.provider_config import get_config_loader
 from worker.services.deadlines import deadline_for, record_miss, record_timely
 from worker.services.job_outcome import mark_settled_by_callback
 from worker.services.late_usage import CallScope, abandon, run_in_scope, target_from_attempt
-from worker.services.llm_client import PROVIDER_COOLDOWNS, provider_park_remaining
+from worker.services.llm_client import is_cooling_down, provider_park_remaining
 from worker.services.qa_coverage import LOCAL, fill_coverage
 from worker.services.refusal import (
     agreeing_outputs,
@@ -102,11 +102,12 @@ def _release_call_slot(_future=None) -> None:
         _calls_in_flight = max(0, _calls_in_flight - 1)
 
 
-def _rate_limited_now(provider) -> bool:
-    """A 429 cooldown or a parked key on the provider: a miss then is not the model being slow."""
+def _rate_limited_now(provider, model=None) -> bool:
+    """A 429 cooldown or a parked key on the provider (on OpenRouter, the model): a miss then is not
+    the model being slow."""
     if not provider:
         return False
-    return PROVIDER_COOLDOWNS.get(provider, 0.0) > time.time() or provider_park_remaining(provider) > 0
+    return is_cooling_down(provider, model) or provider_park_remaining(provider) > 0
 
 
 def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
@@ -153,7 +154,7 @@ def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
         future.add_done_callback(lambda _f: _late_call_done(label, start, scope))
         if outcome is not None:
             outcome["deadline"] = True
-        if not _rate_limited_now(provider):
+        if not _rate_limited_now(provider, label):
             record_miss(provider, label, deadline)
         return None
     except Exception as e:
