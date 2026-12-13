@@ -75,7 +75,7 @@ def test_perform_redo_ocr_routes_local_fallback_through_rapidocr(monkeypatch):
         provider = "paddleocr"
         vlm_model = ""
 
-        def resolve_key(self):
+        def resolve_key(self, provider=None):
             return ""
 
     monkeypatch.setattr("worker.config.OCR_CONFIG", _Cfg())

@@ -57,9 +57,10 @@ def test_process_region_redo_ocr(mock_post, mock_get, mock_perform_ocr, mock_dow
     mock_download.assert_called_once()
 
     mock_perform_ocr.assert_called_once()
-    args, _kwargs = mock_perform_ocr.call_args
+    args, kwargs = mock_perform_ocr.call_args
     assert isinstance(args[0], bytes)
     assert args[1] == "ja"
+    assert kwargs["job_data"] is job_data, "the redo reads with the chapter's OCR model and settings"
 
     mock_post.assert_called_once()
     post_args, post_kwargs = mock_post.call_args
@@ -169,6 +170,7 @@ def test_process_qa_re_ocr(mock_post, mock_get, mock_perform_ocr, mock_download)
     process_qa_re_ocr(job_data)
 
     assert mock_perform_ocr.call_count == 2
+    assert all(c.kwargs["job_data"] is job_data for c in mock_perform_ocr.call_args_list)
     mock_post.assert_called_once()
     payload = mock_post.call_args[1]["json"]
     assert payload["imageId"] == "image-uuid-1"

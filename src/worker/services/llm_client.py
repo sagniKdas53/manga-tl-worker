@@ -18,9 +18,6 @@ from tenacity.stop import stop_after_attempt
 from tenacity.wait import wait_exponential
 
 from worker.config import (
-    OPENROUTER_IGNORE_PROVIDERS,
-    OPENROUTER_QUANTIZATIONS,
-    OPENROUTER_REQUIRE_PARAMETERS,
     get_llm_session,
     log_payload,
     logger,
@@ -35,6 +32,7 @@ from worker.services.call_outcome import (
     policy_code,
 )
 from worker.services.late_usage import new_call_id
+from worker.services.provider_pins import pin_for, provider_preferences, served_by_pin
 from worker.services.reasoning import current_answer_tokens, current_effort, plan_reasoning
 from worker.services.refusal import classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
@@ -288,11 +286,20 @@ COOLDOWN_MAX_SECONDS = 120.0
 AUTH_FAILURE_COOLDOWN_SECONDS = 300.0
 
 
-def provider_park_remaining(provider: str | None) -> float:
-    """Seconds until a parked provider's key may be tried again; 0 when it is not parked."""
+def provider_park_remaining(provider: str | None, model: str | None = None) -> float:
+    """Seconds until a parked provider's key may be tried again; 0 when it is not parked.
+
+    With a model pinned on OpenRouter, a rejected BYOK key parks only that pin
+    (``openrouter|pin:<slug>``, see ``LLMClient``), so the pin's park counts too.
+    """
     if not provider:
         return 0.0
-    return max(0.0, PROVIDER_AUTH_FAILURES.get(provider.lower().strip(), 0.0) - time.time())
+    key = provider.lower().strip()
+    until = PROVIDER_AUTH_FAILURES.get(key, 0.0)
+    pin = pin_for(model) if model and key == "openrouter" else None
+    if pin:
+        until = max(until, PROVIDER_AUTH_FAILURES.get(f"{key}|pin:{pin}", 0.0))
+    return max(0.0, until - time.time())
 
 
 class ProviderParked(Exception):
@@ -308,17 +315,40 @@ class ProviderParked(Exception):
         self.retry_after = retry_after
 
 
-def is_provider_auth_parked(provider: str | None) -> bool:
+def is_provider_auth_parked(provider: str | None, model: str | None = None) -> bool:
     """True while a provider's key is known-rejected and calls to it short-circuit.
+
+    With ``model``, a parked OpenRouter pin for that model counts too (``provider_park_remaining``).
 
     Callers use this to decide whether falling back across a provider boundary is warranted.
     Normally it is not — a chapter pinned to a provider presumably wants that provider — but a
     pinned provider parked here will refuse every request until the cooldown lapses, so staying
     on it means failing the whole chapter rather than degrading to a working one.
     """
+    return provider_park_remaining(provider, model) > 0
+
+
+def cooldown_key(provider: str, model: str | None = None) -> str:
+    """The key a 429 cooldown is kept under.
+
+    A direct provider's key has one rate limit, so its cooldown is provider-wide. OpenRouter's 429s
+    come from one model's upstream (or the BYOK key behind a pin), so its cooldown is per model:
+    keyed on the provider alone, one model's 429 paused every OpenRouter call, including the
+    app-level fallback to a different model.
+    """
+    if provider == "openrouter" and model:
+        return f"{provider}|{model}"
+    return provider
+
+
+def is_cooling_down(provider: str | None, model: str | None = None) -> bool:
+    """True while a 429 cooldown covers this provider (or, on OpenRouter, this model)."""
     if not provider:
         return False
-    return time.time() < PROVIDER_AUTH_FAILURES.get(provider.lower().strip(), 0.0)
+    now = time.time()
+    return (
+        PROVIDER_COOLDOWNS.get(provider, 0.0) > now or PROVIDER_COOLDOWNS.get(cooldown_key(provider, model), 0.0) > now
+    )
 
 
 def wait_for_cooldown(provider: str, max_wait: float = 60.0):
@@ -400,6 +430,12 @@ class LLMClient:
         if extra := provider_info.get("extra_headers"):
             self.headers.update(extra)
 
+        # The OpenRouter host this model is pinned to (BYOK), if any; see services/provider_pins.
+        self.pin = pin_for(self.model) if provider == "openrouter" else None
+        # Where this client's 429 cooldown and rejected-key park are kept. A pinned model's key is
+        # the BYOK key behind the pin, so a rejection parks the pin, not all of OpenRouter.
+        self._cooldown_key = cooldown_key(provider, self.model)
+        self._auth_key = f"{provider}|pin:{self.pin}" if self.pin else provider
         self._degraded_format = (self.provider, self.model) in DEGRADED_FORMATS
         self._strict_format = (self.provider, self.model) in STRICT_FORMATS
         # What a 404 from OpenRouter's routing has turned off for this client's calls: "hosts" (the
@@ -434,7 +470,7 @@ class LLMClient:
             status_code=status_code,
         )
         if cause == "rate_limited":
-            outcome.retry_after = max(0.0, PROVIDER_COOLDOWNS.get(self.provider, 0.0) - time.time()) or None
+            outcome.retry_after = max(0.0, PROVIDER_COOLDOWNS.get(self._cooldown_key, 0.0) - time.time()) or None
         return outcome
 
     def call(
@@ -462,18 +498,24 @@ class LLMClient:
             logger.warning(f"{self.req_prefix}Missing URL or API key for provider '{self.provider}'")
             return self._operational("missing_config", dispatched=False)
 
-        auth_failed_until = PROVIDER_AUTH_FAILURES.get(self.provider, 0.0)
+        auth_failed_until = max(
+            PROVIDER_AUTH_FAILURES.get(self.provider, 0.0), PROVIDER_AUTH_FAILURES.get(self._auth_key, 0.0)
+        )
         if time.time() < auth_failed_until:
+            whose = (
+                f"pin '{self.pin}'"
+                if self.pin and self._auth_key in PROVIDER_AUTH_FAILURES
+                else f"provider '{self.provider}'"
+            )
             logger.warning(
-                f"{self.req_prefix}Skipping provider '{self.provider}' — its API key was rejected; "
+                f"{self.req_prefix}Skipping {whose} — its API key was rejected; "
                 f"not retrying for another {auth_failed_until - time.time():.0f}s."
             )
             return self._operational("auth_parked", dispatched=False)
 
-        wait_for_cooldown(self.provider)
-        cooldown_until = PROVIDER_COOLDOWNS.get(self.provider, 0.0)
-        if time.time() < cooldown_until:
-            logger.warning(f"{self.req_prefix}Skipping provider '{self.provider}' — still in cooldown")
+        wait_for_cooldown(self._cooldown_key)
+        if is_cooling_down(self.provider, self.model):
+            logger.warning(f"{self.req_prefix}Skipping '{self._cooldown_key}' — still in cooldown")
             return self._operational("cooldown", dispatched=False)
 
         enforce_rate_limit(self.provider, self.rate_limits)
@@ -496,10 +538,18 @@ class LLMClient:
         except (TransientAPIError, PermanentAPIError) as e:
             # The message can carry the provider's raw body, which may echo the request: codes
             # only at warning level, the body at debug.
-            logger.error(
-                f"{self.req_prefix}LLM call failed for provider '{self.provider}': "
-                f"{type(e).__name__} cause={e.cause} status={e.status_code}"
-            )
+            if self.pin:
+                # Handled like any other failure (the app-level fallback runs); named so a run of
+                # these points at the key behind the pin (empty prepay, rate limit), not the model.
+                logger.error(
+                    f"{self.req_prefix}BYOK pin failed: model={self.model} provider={self.pin} "
+                    f"status={e.status_code} cause={e.cause}"
+                )
+            else:
+                logger.error(
+                    f"{self.req_prefix}LLM call failed for provider '{self.provider}': "
+                    f"{type(e).__name__} cause={e.cause} status={e.status_code}"
+                )
             logger.debug(f"{self.req_prefix}LLM failure detail: {e}")
             return self._operational(e.cause, dispatched=True, status_code=e.status_code)
 
@@ -609,32 +659,19 @@ class LLMClient:
         # request and what the cache discount came to; a local rate table can only guess at both.
         payload["usage"] = {"include": True}
 
-        if self.routing_strategy == "lowest-cost":
-            payload["provider"] = {
-                "allow_fallbacks": True,
-                "sort": "price",
-            }
-        elif self.routing_strategy == "highest-throughput":
-            payload["provider"] = {"allow_fallbacks": True, "sort": "throughput"}
-
-        # Skip the hosts measured to ignore the request (config.OPENROUTER_QUANTIZATIONS). Relaxed
-        # for the rest of this client's calls if no host of the model is left (_relax_routing).
-        provider = payload.setdefault("provider", {})
-        if "hosts" not in self._relaxed_routing:
-            if OPENROUTER_QUANTIZATIONS:
-                provider["quantizations"] = list(OPENROUTER_QUANTIZATIONS)
-            if OPENROUTER_IGNORE_PROVIDERS:
-                provider["ignore"] = list(OPENROUTER_IGNORE_PROVIDERS)
-        if (
-            OPENROUTER_REQUIRE_PARAMETERS
-            and "response_format" in payload
-            and "require_parameters" not in self._relaxed_routing
-        ):
-            provider["require_parameters"] = True
-            if "reasoning" in self._relaxed_routing:
-                payload.pop("reasoning", None)
-        if not provider:
-            payload.pop("provider")
+        # One function decides the provider block for every OpenRouter call (services/provider_pins):
+        # a pinned model goes only to its pin, anything else keeps Routing Strategy and the host
+        # filters, relaxed for the rest of this client's calls by a routing 404 (_relax_routing).
+        provider = provider_preferences(
+            self.model,
+            self.routing_strategy,
+            has_schema="response_format" in payload,
+            relaxed=self._relaxed_routing,
+        )
+        if provider.get("require_parameters") and "reasoning" in self._relaxed_routing:
+            payload.pop("reasoning", None)
+        if provider:
+            payload["provider"] = provider
 
         # Inject OpenRouter cache_control on system prompt if present
         if "messages" in payload:
@@ -723,6 +760,8 @@ class LLMClient:
 
             if response.status_code == 429:
                 cooldown_time = self._register_rate_limit(response.headers.get("Retry-After"))
+                # A pinned model's 429 is retried like any other: the translation ladder has no
+                # model fallback for a rate limit, so giving up here would only fail the region.
                 raise TransientAPIError(
                     f"Rate limited (429), cooldown: {cooldown_time}s", status_code=429, cause="rate_limited"
                 )
@@ -770,14 +809,16 @@ class LLMClient:
             # identical 401s and failed 11 of 50 translation jobs. Parking the provider on cooldown
             # makes call() short-circuit the rest of those attempts and says why, once, loudly.
             with _STATE_LOCK:
-                PROVIDER_AUTH_FAILURES[self.provider] = time.time() + AUTH_FAILURE_COOLDOWN_SECONDS
+                PROVIDER_AUTH_FAILURES[self._auth_key] = time.time() + AUTH_FAILURE_COOLDOWN_SECONDS
+            # A pinned call's key is the BYOK key behind the pin, so only models on that pin are parked.
+            whose = f"pin '{self.pin}' (BYOK key)" if self.pin else f"provider '{self.provider}'"
             logger.error(
-                f"{self.req_prefix}Authentication failed for provider '{self.provider}' ({response.status_code}) — "
-                f"check its API key. Skipping this provider for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s."
+                f"{self.req_prefix}Authentication failed for {whose} ({response.status_code}) — "
+                f"check its API key. Skipping it for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s."
             )
             raise PermanentAPIError(
-                f"Authentication failed for provider '{self.provider}' ({response.status_code}) — check its API "
-                f"key. Skipping this provider for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s. {response.text}",
+                f"Authentication failed for {whose} ({response.status_code}) — check its API "
+                f"key. Skipping it for {AUTH_FAILURE_COOLDOWN_SECONDS:.0f}s. {response.text}",
                 status_code=response.status_code,
                 cause="auth_rejected",
             )
@@ -856,22 +897,24 @@ class LLMClient:
         if retry_after and retry_after.isdigit():
             cooldown_time = float(retry_after)
         with _STATE_LOCK:
-            consecutive = PROVIDER_CONSECUTIVE_429S.get(self.provider, 0) + 1
-            PROVIDER_CONSECUTIVE_429S[self.provider] = consecutive
+            consecutive = PROVIDER_CONSECUTIVE_429S.get(self._cooldown_key, 0) + 1
+            PROVIDER_CONSECUTIVE_429S[self._cooldown_key] = consecutive
             multiplier = min(2 ** (consecutive - 1), COOLDOWN_MAX_SECONDS / COOLDOWN_BASE_SECONDS)
             cooldown_time = max(cooldown_time, COOLDOWN_BASE_SECONDS * multiplier)
-            PROVIDER_COOLDOWNS[self.provider] = time.time() + cooldown_time
+            PROVIDER_COOLDOWNS[self._cooldown_key] = time.time() + cooldown_time
         return cooldown_time
 
     def _parse_response(self, data: dict, elapsed: float, call_id: str = "") -> LLMResponse:
         """Normalize response JSON from Anthropic or OpenAI format."""
         with _STATE_LOCK:
-            PROVIDER_CONSECUTIVE_429S.pop(self.provider, None)
-            PROVIDER_AUTH_FAILURES.pop(self.provider, None)
+            PROVIDER_CONSECUTIVE_429S.pop(self._cooldown_key, None)
+            PROVIDER_AUTH_FAILURES.pop(self._auth_key, None)
 
         # Only the OpenAI-shaped response carries these; the Anthropic branch leaves them at their
         # defaults and falls back to the local estimator.
         authoritative_cost = None
+        byok_cost = None
+        openrouter_fee = None
         refusal_text = ""
         generation_id = ""
         upstream_provider = ""
@@ -932,6 +975,14 @@ class LLMClient:
             # Present only because _inject_routing_and_caching asks for it; absent on providers
             # that do not report a cost, which is what the estimator fallback is for.
             authoritative_cost = usage.get("cost")
+            # A BYOK call's usage.cost is only OpenRouter's fee; what the provider charged the key
+            # (Google credits, for an AI Studio pin) is cost_details.upstream_inference_cost. Read
+            # alone, usage.cost under-reported such a call ~20x, and as 0 inside the free BYOK allowance.
+            upstream = (usage.get("cost_details") or {}).get("upstream_inference_cost")
+            if usage.get("is_byok") and isinstance(upstream, (int, float)):
+                byok_cost = float(upstream)
+                openrouter_fee = float(authoritative_cost or 0.0)
+                authoritative_cost = openrouter_fee + byok_cost
             message = choices[0].get("message") if choices else None
             refusal_field = message.get("refusal") if isinstance(message, dict) else None
             refusal_text = refusal_field.strip() if isinstance(refusal_field, str) else ""
@@ -983,8 +1034,27 @@ class LLMClient:
             logger.info(f"{self.req_prefix}Cost ({cost_source}): ${cost:.5f}")
         else:
             logger.warning(f"{self.req_prefix}Cost unknown for {self.model} — no price available")
+        if byok_cost is not None:
+            logger.info(
+                f"{self.req_prefix}BYOK: ${byok_cost:.5f} billed to your {upstream_provider or 'provider'} key "
+                f"+ ${openrouter_fee or 0.0:.5f} OpenRouter fee"
+            )
         if generation_id:
-            logger.info(f"{self.req_prefix}Generation {generation_id} via {upstream_provider or 'unknown'}")
+            pin_note = f" (pinned to {self.pin})" if self.pin else ""
+            logger.info(f"{self.req_prefix}Generation {generation_id} via {upstream_provider or 'unknown'}{pin_note}")
+        if self.provider == "openrouter":
+            # Every field of the call on one line, for grep: what was asked, who served it, what it cost.
+            cost_str = f"${cost:.5f}" if cost is not None else "unknown"
+            logger.info(
+                f"{self.req_prefix}LLM call: model={self.model} served_by={upstream_provider or 'unknown'} "
+                f"pin={self.pin or '-'} byok={'yes' if byok_cost is not None else 'no'} "
+                f"tokens={prompt_tokens}/{completion_tokens} cost={cost_str} latency={duration_ms}ms"
+            )
+        if self.pin and not served_by_pin(self.pin, upstream_provider):
+            logger.warning(
+                f"{self.req_prefix}Pinned model {self.model} was served by '{upstream_provider}', not its pin "
+                f"'{self.pin}': this call was not billed to the pinned key."
+            )
 
         verdict = classify_structured(data, finish_reason=finish_reason, content=content)
         if verdict.refused:

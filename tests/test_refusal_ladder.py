@@ -242,6 +242,21 @@ def test_a_parked_provider_has_no_eligible_alternate():
     assert {c[0] for c in script.calls} == {"P"}
 
 
+def test_an_alternate_behind_a_parked_pin_is_skipped():
+    from worker.services.translation_recovery import eligible_alternate
+
+    def parked(provider, model=None):
+        return model == "pinned/parked"
+
+    with patch("worker.services.translation_recovery.is_provider_auth_parked", side_effect=parked):
+        alternates = ["pinned/parked", "healthy/model"]
+        assert eligible_alternate("openrouter", "declined/model", alternates, True) == (
+            "openrouter",
+            "healthy/model",
+        )
+        assert eligible_alternate("openrouter", "declined/model", ["pinned/parked"], True) is None
+
+
 # --- blocks, unreadables, operational ----------------------------------------------------------
 
 

@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.test_llm_client import no_retry_sleep  # noqa: F401  (the retry-ladder fixture)
-from worker.services import llm_client
+from worker.services import provider_pins
 from worker.services.llm_client import LLMClient
 
 SCHEMA = {"type": "object", "properties": {"a": {"type": "string"}}}
@@ -186,8 +186,8 @@ def test_a_call_without_a_schema_keeps_its_reasoning_budget(mock_post):
 
 @patch("worker.services.llm_client.requests.post")
 def test_empty_settings_turn_the_filters_off(mock_post, monkeypatch):
-    monkeypatch.setattr(llm_client, "OPENROUTER_QUANTIZATIONS", [])
-    monkeypatch.setattr(llm_client, "OPENROUTER_IGNORE_PROVIDERS", [])
-    monkeypatch.setattr(llm_client, "OPENROUTER_REQUIRE_PARAMETERS", False)
+    monkeypatch.setattr(provider_pins, "OPENROUTER_QUANTIZATIONS", [])
+    monkeypatch.setattr(provider_pins, "OPENROUTER_IGNORE_PROVIDERS", [])
+    monkeypatch.setattr(provider_pins, "OPENROUTER_REQUIRE_PARAMETERS", False)
     client = LLMClient(provider="openrouter", api_key="k", model="m", routing_strategy="lowest-cost")
     assert _sent(mock_post, client, response_schema=SCHEMA)[0]["provider"] == {"allow_fallbacks": True, "sort": "price"}
