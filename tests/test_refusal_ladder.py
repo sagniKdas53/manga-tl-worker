@@ -37,6 +37,7 @@ ECHO = "echo"  # the source handed back, which validation rejects
 WHOLE_DECLINE = "whole_decline"
 BLOCK = "block"
 TIMEOUT = "timeout"
+LOST = "lost"  # sent, reply lost: it may have been charged
 TRUNCATED = "truncated"
 
 PROSE_DECLINE = "I'm sorry, but I can't translate this content."
@@ -75,6 +76,7 @@ class Script:
                 WHOLE_DECLINE: (DECLINED, "provider_stop_reason"),
                 BLOCK: (PROVIDER_BLOCKED, "PROHIBITED_CONTENT"),
                 TIMEOUT: (OPERATIONAL, "deadline"),
+                LOST: (OPERATIONAL, "delivery_uncertain"),
                 TRUNCATED: (UNUSABLE, "truncated"),
             }[behaviour]
             outcome["call"] = CallOutcome(kind, cause=cause, model=model, dispatched=True)
@@ -283,6 +285,25 @@ def test_a_timeout_on_the_initial_request_is_unavailable_and_nothing_else_is_ask
     regions = _ladder(script, ordinary=("M2",)).run()
     assert len(script.calls) == 1
     assert {r.failure for r in regions.values()} == {"unavailable"}
+
+
+def test_a_lost_reply_is_not_sent_again_and_is_not_unavailable():
+    """Refusal plan section 3: after ambiguous delivery, surface the uncertainty, never re-send.
+
+    "unavailable" is what the handler re-queues, so a lost reply must not become it.
+    """
+    script = Script({("P", "full"): LOST})
+    regions = _ladder(script, ordinary=("M2",)).run()
+    assert len(script.calls) == 1
+    assert {r.failure for r in regions.values()} == {"delivery_uncertain"}
+
+
+def test_a_lost_reply_on_the_alternate_keeps_the_decline():
+    script = Script({("P", "full"): INITIAL_PAGE, ("F", "full"): LOST})
+    regions = _ladder(script).run()
+    assert regions["B"].failure == regions["C"].failure == "refused"
+    # Nothing more is asked after F's reply was lost: F may have answered, and been paid.
+    assert script.calls == [("P", "full", ("A", "B", "C", "D")), ("F", "full", ("B", "C"))]
 
 
 def test_a_rejected_credential_fails_over_once():
