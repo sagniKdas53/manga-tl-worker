@@ -119,3 +119,26 @@ def test_tl_fallback_model_equal_to_the_failed_model_gives_no_fallback(global_op
 
     monkeypatch.setattr(worker.config, "TL_FALLBACK_MODEL", "openai/gpt-5.6-luna")
     assert resolve_fallback_target("openrouter", "openai/gpt-5.6-luna", "k", True) is None
+
+
+@pytest.fixture
+def global_gemini(monkeypatch):
+    from worker.config import TL_CONFIG
+
+    monkeypatch.setattr(TL_CONFIG, "provider", "gemini")
+    monkeypatch.setattr(TL_CONFIG, "llm_model", "gemini-direct")
+    monkeypatch.setattr(TL_CONFIG, "resolve_key", lambda provider=None: "global-key")
+    return TL_CONFIG
+
+
+def test_a_parked_byok_pin_lets_its_model_cross_providers(monkeypatch, global_gemini):
+    from worker.services import provider_pins
+
+    monkeypatch.setenv(provider_pins.PINS_ENV, '{"google/pinned": "google-ai-studio"}')
+    park("openrouter|pin:google-ai-studio")
+
+    target = resolve_fallback_target("openrouter", "google/pinned", "or-key", True)
+
+    assert target == ("gemini", "global-key", "gemini-direct")
+    # Another OpenRouter model is not behind that pin, so its key is still answering.
+    assert resolve_fallback_target("openrouter", "z-ai/unpinned", "or-key", True) is None

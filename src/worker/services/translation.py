@@ -582,7 +582,8 @@ def resolve_fallback_target(provider, user_model, api_key, use_fallback_models, 
             return (provider, api_key, second) if second and second != user_model else None
         return provider, api_key, global_model
 
-    if not is_provider_auth_parked(provider):
+    # A pinned model's rejected BYOK key parks only its pin, so ask about this model's route.
+    if not is_provider_auth_parked(provider, user_model):
         logger.info(
             f"{req_prefix}No cross-provider fallback: '{provider}' is pinned and still answering; "
             f"not substituting global default '{global_provider}'."
