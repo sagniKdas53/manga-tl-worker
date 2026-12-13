@@ -22,7 +22,8 @@ path, and no path loops:
     OCR work. No translation request.
 ``operational`` (rate limit, deadline, server error, parked credential, no endpoint)
     No content decision. The region keeps any earlier decline; otherwise it is "unavailable",
-    which the handler may re-queue. A rejected or parked credential may still cross to the global
+    which the handler may re-queue -- except after a reply lost in flight, which is
+    "delivery_uncertain" and is never sent again automatically. A rejected or parked credential may still cross to the global
     provider through the existing authorized credential failover.
 
 Every reply, including each recovery's, passes the same answer gate before anything is applied:
@@ -45,6 +46,7 @@ from dataclasses import dataclass, field
 from worker.config import logger
 from worker.services.call_outcome import (
     DECLINED,
+    DELIVERY_UNCERTAIN,
     OPERATIONAL,
     PRODUCED,
     PROVIDER_BLOCKED,
@@ -421,6 +423,10 @@ class Ladder:
             region.pending = ""
             if region.declined_in_context:
                 region.failure = "refused"
+            elif cause == DELIVERY_UNCERTAIN:
+                # Sent, reply lost: it may have run and been charged. Not "unavailable", which the
+                # handler re-queues -- that would send it again. A person redoes it, or not.
+                region.failure = DELIVERY_UNCERTAIN
             elif region.failure not in ("refused", "rejected"):
                 # A content verdict from an earlier rung stands: re-running the job would ask the
                 # same question of the same models. Only a region nobody judged is worth a retry.

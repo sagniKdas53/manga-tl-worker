@@ -774,6 +774,99 @@ def test_a_page_that_got_no_answer_at_all_still_raises_for_retry(
     assert not any(url.endswith("/translation") for url in callback_urls)
 
 
+@patch("worker.services.translation.try_local_ai")
+@patch("worker.services.translation.try_cloud_ai")
+@patch("worker.handlers.translation.requests.get")
+@patch("worker.handlers.translation.requests.post")
+@patch("worker.config.TL_CONFIG")
+def test_a_page_whose_reply_was_lost_is_reported_not_re_queued(
+    mock_tl_config,
+    mock_post,
+    mock_get,
+    mock_try_cloud_ai,
+    mock_try_local_ai,
+):
+    """Refusal plan section 3, ambiguous delivery: the request went out and its reply was lost.
+
+    It may have run and been charged, so the job is not re-queued to send it again (the raise in
+    the test above is for "unavailable" only). The callback files the region as
+    ``delivery_uncertain`` for a person to redo.
+    """
+    from worker.services.call_outcome import OPERATIONAL, CallOutcome
+
+    mock_tl_config.provider = "gemini"
+    mock_tl_config.resolve_key.return_value = "fake-gemini-key"
+    mock_tl_config.llm_model = "gemini-1.5-pro"
+    mock_get.return_value = MagicMock(status_code=200, json=lambda: _image_info_one_region())
+
+    def lost(*_args, outcome=None, **_kwargs):
+        if outcome is not None:
+            outcome["call"] = CallOutcome(OPERATIONAL, cause="delivery_uncertain", dispatched=True)
+        return None
+
+    mock_try_cloud_ai.side_effect = lost
+    mock_try_local_ai.return_value = None
+    mock_post.return_value = MagicMock(status_code=200)
+
+    process_translation({"imageId": "image-uuid-1", "sourceLanguage": "ja", "targetLanguage": "en"})
+
+    payload = next(c.kwargs["json"] for c in mock_post.call_args_list if c.args and c.args[0].endswith("/translation"))
+    assert payload["allFailed"] is True
+    entry = payload["translations"][0]
+    assert entry["translationFailed"] is True
+    assert entry["failureReason"] == "delivery_uncertain"
+    assert mock_try_cloud_ai.call_count == 1
+
+
+@patch("worker.services.translation.try_local_ai")
+@patch("worker.services.translation.try_cloud_ai")
+@patch("worker.handlers.translation.requests.get")
+@patch("worker.handlers.translation.requests.post")
+@patch("worker.config.TL_CONFIG")
+def test_a_page_with_a_lost_reply_is_not_re_queued_for_its_unanswered_regions(
+    mock_tl_config,
+    mock_post,
+    mock_get,
+    mock_try_cloud_ai,
+    mock_try_local_ai,
+):
+    """A lost reply in one batch and no answer in another: re-queueing the page for the second
+    would send the first again, and that one may already have been charged. So the page is
+    reported, each region with its own reason, and retrying is left to a person."""
+    from worker.services.call_outcome import OPERATIONAL, CallOutcome
+
+    mock_tl_config.provider = "gemini"
+    mock_tl_config.resolve_key.return_value = "fake-gemini-key"
+    mock_tl_config.llm_model = "gemini-1.5-pro"
+    # Nine regions: two batches (eight, then one).
+    regions = [
+        {**_image_info_one_region()["ocrRegions"][0], "id": f"region-uuid-{n}", "bubbleReadingOrder": n}
+        for n in range(1, 10)
+    ]
+    info = {**_image_info_one_region(), "ocrRegions": regions}
+    mock_get.return_value = MagicMock(status_code=200, json=lambda: info)
+
+    def answer(_provider, _key, _model, prompt, *_args, outcome=None, **_kwargs):
+        # The request's own items come last, after the page manifest that lists every region.
+        items = str(prompt).rsplit("Input:", 1)[-1]
+        lone = "region-uuid-9" in items and "region-uuid-1" not in items
+        if outcome is not None:
+            cause = "delivery_uncertain" if lone else "deadline"
+            outcome["call"] = CallOutcome(OPERATIONAL, cause=cause, dispatched=lone)
+        return None
+
+    mock_try_cloud_ai.side_effect = answer
+    mock_try_local_ai.return_value = None
+    mock_post.return_value = MagicMock(status_code=200)
+
+    process_translation({"imageId": "image-uuid-1", "sourceLanguage": "ja", "targetLanguage": "en"})
+
+    payload = next(c.kwargs["json"] for c in mock_post.call_args_list if c.args and c.args[0].endswith("/translation"))
+    reasons = {t["regionId"]: t["failureReason"] for t in payload["translations"]}
+    assert reasons["region-uuid-9"] == "delivery_uncertain"
+    assert {reasons[f"region-uuid-{n}"] for n in range(1, 9)} == {"unavailable"}
+
+
 @patch("worker.utils.rate_limit.get_job_costs", return_value=[])
 @patch("worker.handlers.translation.translate_batch_llm")
 @patch("worker.handlers.translation.requests.get")

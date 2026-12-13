@@ -43,6 +43,11 @@ PROVIDER_BLOCKED = "provider_blocked"
 UNUSABLE = "unusable"
 OPERATIONAL = "operational"
 
+# The operational cause for a request that was sent but whose reply never arrived (refusal plan
+# section 3, ambiguous delivery). It may have run and been charged, so nothing sends it again: the
+# region is reported for a person to redo, and the job is not re-queued for it.
+DELIVERY_UNCERTAIN = "delivery_uncertain"
+
 # Finish reasons that are an upstream filter, not the model talking. Gemini spells its safety
 # stops in upper case on its native API; the OpenAI shim and OpenRouter say content_filter.
 BLOCK_FINISHES = frozenset({"content_filter", "safety", "prohibited_content", "blocklist", "spii"})
