@@ -35,6 +35,7 @@ from typing import Any
 import requests
 
 from worker.config import logger
+from worker.services.provider_pins import provider_pins
 
 OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"
 NVIDIA_MODELS = "https://integrate.api.nvidia.com/v1/models"
@@ -228,6 +229,19 @@ def _defaults(provider: dict[str, Any]) -> set[str]:
         for key, value in provider.items()
         if key.startswith("default") and key.endswith("Model") and isinstance(value, str) and value
     }
+
+
+def missing_pins(catalog: list[dict[str, Any]]) -> list[str]:
+    """Pinned models OpenRouter no longer lists, each logged once per refresh as a warning.
+
+    A pin names an exact model ID, so a renamed or retired model leaves a pin that matches nothing
+    and the new ID runs unpinned, on OpenRouter credits, until the pin list is updated.
+    """
+    listed = {m.get("id") for m in catalog}
+    missing = sorted(model for model in provider_pins() if model not in listed)
+    for model in missing:
+        logger.warning(f"Catalog refresh: pinned model {model} is not in OpenRouter's catalog; its pin matches nothing")
+    return missing
 
 
 def refresh_openrouter(provider: dict[str, Any], catalog: list[dict[str, Any]]) -> list[str]:
@@ -449,6 +463,7 @@ class CatalogRefresher:
             openrouter, nvidia = fetch_catalogs(self._nvidia_key())
             updated, changes = refresh_document(base, openrouter, nvidia)
             report["valueCandidates"] = {task: value_candidates(openrouter, task) for task in FREE_LIMIT}
+            report["pinsMissing"] = missing_pins(openrouter)
             if nvidia is None:
                 report["nvidia"] = "skipped: no NVIDIA_API_KEY, shortlist left as configured"
 

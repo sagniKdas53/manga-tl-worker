@@ -17,9 +17,6 @@ from tenacity.stop import stop_after_attempt
 from tenacity.wait import wait_exponential
 
 from worker.config import (
-    OPENROUTER_IGNORE_PROVIDERS,
-    OPENROUTER_QUANTIZATIONS,
-    OPENROUTER_REQUIRE_PARAMETERS,
     get_llm_session,
     log_payload,
     logger,
@@ -33,6 +30,7 @@ from worker.services.call_outcome import (
     policy_code,
 )
 from worker.services.late_usage import new_call_id
+from worker.services.provider_pins import pin_for, provider_preferences, served_by_pin
 from worker.services.reasoning import current_answer_tokens, current_effort, plan_reasoning
 from worker.services.refusal import classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
@@ -357,6 +355,8 @@ class LLMClient:
         if extra := provider_info.get("extra_headers"):
             self.headers.update(extra)
 
+        # The OpenRouter host this model is pinned to (BYOK), if any; see services/provider_pins.
+        self.pin = pin_for(self.model) if provider == "openrouter" else None
         self._degraded_format = (self.provider, self.model) in DEGRADED_FORMATS
         self._strict_format = (self.provider, self.model) in STRICT_FORMATS
         # What a 404 from OpenRouter's routing has turned off for this client's calls: "hosts" (the
@@ -453,10 +453,18 @@ class LLMClient:
         except (TransientAPIError, PermanentAPIError) as e:
             # The message can carry the provider's raw body, which may echo the request: codes
             # only at warning level, the body at debug.
-            logger.error(
-                f"{self.req_prefix}LLM call failed for provider '{self.provider}': "
-                f"{type(e).__name__} cause={e.cause} status={e.status_code}"
-            )
+            if self.pin:
+                # Handled like any other failure (the app-level fallback runs); named so a run of
+                # these points at the key behind the pin (empty prepay, rate limit), not the model.
+                logger.error(
+                    f"{self.req_prefix}BYOK pin failed: model={self.model} provider={self.pin} "
+                    f"status={e.status_code} cause={e.cause}"
+                )
+            else:
+                logger.error(
+                    f"{self.req_prefix}LLM call failed for provider '{self.provider}': "
+                    f"{type(e).__name__} cause={e.cause} status={e.status_code}"
+                )
             logger.debug(f"{self.req_prefix}LLM failure detail: {e}")
             return self._operational(e.cause, dispatched=True, status_code=e.status_code)
 
@@ -566,32 +574,19 @@ class LLMClient:
         # request and what the cache discount came to; a local rate table can only guess at both.
         payload["usage"] = {"include": True}
 
-        if self.routing_strategy == "lowest-cost":
-            payload["provider"] = {
-                "allow_fallbacks": True,
-                "sort": "price",
-            }
-        elif self.routing_strategy == "highest-throughput":
-            payload["provider"] = {"allow_fallbacks": True, "sort": "throughput"}
-
-        # Skip the hosts measured to ignore the request (config.OPENROUTER_QUANTIZATIONS). Relaxed
-        # for the rest of this client's calls if no host of the model is left (_relax_routing).
-        provider = payload.setdefault("provider", {})
-        if "hosts" not in self._relaxed_routing:
-            if OPENROUTER_QUANTIZATIONS:
-                provider["quantizations"] = list(OPENROUTER_QUANTIZATIONS)
-            if OPENROUTER_IGNORE_PROVIDERS:
-                provider["ignore"] = list(OPENROUTER_IGNORE_PROVIDERS)
-        if (
-            OPENROUTER_REQUIRE_PARAMETERS
-            and "response_format" in payload
-            and "require_parameters" not in self._relaxed_routing
-        ):
-            provider["require_parameters"] = True
-            if "reasoning" in self._relaxed_routing:
-                payload.pop("reasoning", None)
-        if not provider:
-            payload.pop("provider")
+        # One function decides the provider block for every OpenRouter call (services/provider_pins):
+        # a pinned model goes only to its pin, anything else keeps Routing Strategy and the host
+        # filters, relaxed for the rest of this client's calls by a routing 404 (_relax_routing).
+        provider = provider_preferences(
+            self.model,
+            self.routing_strategy,
+            has_schema="response_format" in payload,
+            relaxed=self._relaxed_routing,
+        )
+        if provider.get("require_parameters") and "reasoning" in self._relaxed_routing:
+            payload.pop("reasoning", None)
+        if provider:
+            payload["provider"] = provider
 
         # Inject OpenRouter cache_control on system prompt if present
         if "messages" in payload:
@@ -929,7 +924,13 @@ class LLMClient:
         else:
             logger.warning(f"{self.req_prefix}Cost unknown for {self.model} — no price available")
         if generation_id:
-            logger.info(f"{self.req_prefix}Generation {generation_id} via {upstream_provider or 'unknown'}")
+            pin_note = f" (pinned to {self.pin})" if self.pin else ""
+            logger.info(f"{self.req_prefix}Generation {generation_id} via {upstream_provider or 'unknown'}{pin_note}")
+        if self.pin and not served_by_pin(self.pin, upstream_provider):
+            logger.warning(
+                f"{self.req_prefix}Pinned model {self.model} was served by '{upstream_provider}', not its pin "
+                f"'{self.pin}': this call was not billed to the pinned key."
+            )
 
         verdict = classify_structured(data, finish_reason=finish_reason, content=content)
         if verdict.refused:
