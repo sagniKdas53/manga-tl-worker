@@ -159,6 +159,9 @@ def test_malformed_pins_are_skipped(monkeypatch, value):
         ("google-ai-studio", "Google", False),  # Vertex reports itself as "Google"
         ("google-ai-studio", "", True),  # nothing reported, nothing to compare
         ("minimax", "MiniMax", True),
+        ("google-vertex", "Google", True),  # a Vertex pin served by Vertex is a match
+        ("google-vertex/us-east5", "Google", True),
+        ("google-vertex", "Google AI Studio", False),
     ],
 )
 def test_served_by_pin_compares_the_reported_host_to_the_slug(pin, reported, expected):
