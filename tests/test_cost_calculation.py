@@ -254,11 +254,11 @@ def test_disable_flag_also_suppresses_a_provider_reported_cost(mock_redis):
     assert get_job_costs()[-1]["estimated_cost"] is None
 
 
-@patch("worker.services.ocr.requests.post")
+@patch("worker.services.llm_client.requests.post")
 def test_cloud_ocr_calls_are_recorded(mock_post):
-    """try_cloud_ocr posts to the provider directly rather than going through LLMClient, so without
-    an explicit record every cloud QA re-OCR and region-redo OCR call was invisible: the job's cost
-    list stayed empty and the callback omitted the cost object entirely."""
+    """Every cloud QA re-OCR and region-redo OCR call is recorded against the job. It once posted to
+    the provider directly and was invisible: the job's cost list stayed empty and the callback
+    omitted the cost object entirely. It now goes through LLMClient, which records it (worker #139)."""
     from worker.services.ocr import try_cloud_ocr
 
     mock_resp = MagicMock()

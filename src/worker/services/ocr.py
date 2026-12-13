@@ -4,7 +4,6 @@ import logging
 
 import cv2
 import numpy as np
-import requests
 
 from worker.config import redact
 from worker.model_manager import get_local_ocr_backend, model_manager
@@ -121,64 +120,18 @@ def parse_rapid_ocr_results(raw_result):
     return results
 
 
-def _record_cloud_ocr_cost(res_json, provider, model):
-    """Record a cloud OCR call against the current job.
+#: The model a cloud OCR provider falls back to when neither the job nor OCR_VLM_MODEL names one.
+#: Kept identical to the batched OCR handler (handlers/ocr.py), so a redo reads with what OCR read.
+DEFAULT_CLOUD_OCR_MODELS = {
+    "openrouter": "google/gemini-2.5-flash",
+    "gemini": "gemini-1.5-flash",
+    "nvidia": "nvidia/nemotron-nano-12b-v2-vl",
+}
 
-    This path posts to the provider directly instead of going through LLMClient, so nothing else
-    records it — every cloud QA re-OCR and region-redo OCR call was invisible to cost accounting,
-    and the callback simply omitted the cost object because the job's list was empty.
-    """
-    from worker.utils.rate_limit import record_llm_call
-
-    try:
-        cache_write_tokens = 0
-        authoritative_cost = None
-
-        if provider == "gemini":
-            usage = res_json.get("usageMetadata") or {}
-            cached_tokens = usage.get("cachedContentTokenCount") or 0
-            prompt_tokens = usage.get("promptTokenCount") or 0
-            completion_tokens = usage.get("candidatesTokenCount") or 0
-        elif provider == "anthropic":
-            usage = res_json.get("usage") or {}
-            cached_tokens = usage.get("cache_read_input_tokens") or 0
-            cache_write_tokens = usage.get("cache_creation_input_tokens") or 0
-            # Normalised onto the OpenAI convention, as in llm_client._parse_response.
-            prompt_tokens = (usage.get("input_tokens") or 0) + cached_tokens + cache_write_tokens
-            completion_tokens = usage.get("output_tokens") or 0
-        else:
-            usage = res_json.get("usage") or {}
-            prompt_tokens = usage.get("prompt_tokens") or 0
-            completion_tokens = usage.get("completion_tokens") or 0
-            cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-            authoritative_cost = usage.get("cost")
-
-        record_llm_call(
-            model,
-            prompt_tokens,
-            completion_tokens,
-            provider=provider,
-            cached_tokens=cached_tokens,
-            cache_write_tokens=cache_write_tokens,
-            generation_id=res_json.get("id") or "",
-            upstream_provider=res_json.get("provider") or "",
-            model_resolved=res_json.get("model") or "",
-            # No explicit stage: this path is reached only from perform_redo_ocr, so the callers are
-            # qa_re_ocr and redo. Hardcoding "ocr" here labelled every QA re-OCR and region redo as
-            # ordinary OCR — record_llm_call now takes the queue-derived stage instead, which tells
-            # those three apart.
-            authoritative_cost=authoritative_cost,
-        )
-    except Exception as e:
-        # Never let accounting break OCR itself.
-        logger.warning(f"[OCR] Could not record cloud OCR cost: {redact(e)}")
+CLOUD_OCR_PROVIDERS = ("openai", "openrouter", "gemini", "anthropic", "nvidia")
 
 
-def try_cloud_ocr(img_crop_bytes, provider, api_key, model, qa_feedback=None, routing_strategy=None):
-    import base64
-
-    base64_image = base64.b64encode(img_crop_bytes).decode("utf-8")
-
+def _redo_prompt(qa_feedback):
     feedback_instruction = ""
     if qa_feedback:
         if qa_feedback.lower() == "user_rejected":
@@ -188,7 +141,7 @@ def try_cloud_ocr(img_crop_bytes, provider, api_key, model, qa_feedback=None, ro
         else:
             feedback_instruction = f" The QA reviewer rejected the previous extraction with this feedback: '{qa_feedback}'. Please fix the issue."
 
-    prompt = (
+    return (
         "Respond with a JSON object containing the text shown in this image "
         "and your confidence score. Use the format: "
         '{"text": "<extracted text>", "confidence": <0.0-1.0>}. '
@@ -198,173 +151,77 @@ def try_cloud_ocr(img_crop_bytes, provider, api_key, model, qa_feedback=None, ro
         f"{feedback_instruction}"
     )
 
-    url = ""
-    headers = {}
-    payload = {}
 
-    if provider == "openai":
-        url = "https://api.openai.com/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": model or "gpt-4o-mini",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
-                        },
-                    ],
-                }
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "ocr_result",
-                    "schema": OCR_SINGLE_SCHEMA,
-                    "strict": True,
-                },
-            },
-        }
-    elif provider == "openrouter":
-        url = "https://openrouter.ai/api/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": model or "google/gemini-2.5-flash",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
-                        },
-                    ],
-                }
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "ocr_result",
-                    "schema": OCR_SINGLE_SCHEMA,
-                    "strict": True,
-                },
-            },
-            "plugins": [{"id": "response-healing"}],
-            # Same reason as llm_client: ask OpenRouter what the call actually cost rather than
-            # inferring it from a local rate table.
-            "usage": {"include": True},
-        }
-    elif provider == "gemini":
-        gemini_model = model or "gemini-1.5-flash"
-        if "/" not in gemini_model:
-            gemini_model = f"models/{gemini_model}"
-        url = f"https://generativelanguage.googleapis.com/v1beta/{gemini_model}:generateContent?key={api_key}"
-        headers = {"Content-Type": "application/json"}
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt},
-                        {
-                            "inlineData": {
-                                "mimeType": "image/jpeg",
-                                "data": base64_image,
-                            }
-                        },
-                    ]
-                }
-            ]
-        }
-    elif provider == "anthropic":
-        url = "https://api.anthropic.com/v1/messages"
-        headers = {
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": model or "claude-3-5-sonnet-20241022",
-            "max_tokens": 1000,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/jpeg",
-                                "data": base64_image,
-                            },
-                        },
-                        {"type": "text", "text": prompt},
-                    ],
-                }
-            ],
-        }
-    else:
+def try_cloud_ocr(img_crop_bytes, provider, api_key, model, qa_feedback=None, routing_strategy=None):
+    """Read one crop with a cloud VLM. ``(text, confidence)``, or None when nothing usable came back.
+
+    Goes through LLMClient like every other cloud call, so a redo gets the job's routing strategy,
+    provider pins, cooldowns, key parking, refusal classification and cost recording. It used to
+    post to each provider itself and got none of those (worker #139).
+    """
+    import base64
+
+    from worker.services.translation import try_cloud_ai_vision
+
+    base64_image = base64.b64encode(img_crop_bytes).decode("utf-8")
+    raw = try_cloud_ai_vision(
+        provider,
+        api_key,
+        model,
+        _redo_prompt(qa_feedback),
+        base64_image,
+        response_schema=OCR_SINGLE_SCHEMA,
+        routing_strategy=routing_strategy,
+    )
+    if not raw:
         return None
-
     try:
-        res = requests.post(url, json=payload, headers=headers, timeout=(10, 45))
-        if res.status_code == 200:
-            res_json = res.json()
-            _record_cloud_ocr_cost(res_json, provider, model)
-            if provider == "gemini":
-                raw = res_json["candidates"][0]["content"]["parts"][0]["text"]
-            elif provider == "anthropic":
-                raw = res_json["content"][0]["text"]
-            else:
-                raw = res_json["choices"][0]["message"]["content"]
-
-            try:
-                parsed = json.loads(raw.strip())
-                text = parsed.get("text", "")
-                confidence = float(parsed.get("confidence", 1.0))
-                return text.strip(), min(max(confidence, 0.0), 1.0)
-            except (json.JSONDecodeError, ValueError, TypeError):
-                return raw.strip(), 1.0
-        else:
-            logger.error(f"[OCR Redo] Cloud OCR error {res.status_code} from provider={provider}")
-    except Exception as e:
-        logger.error(f"[OCR Redo] Cloud OCR HTTP post failed: {redact(e)}")
-    return None
+        parsed = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
+        text = parsed.get("text", "")
+        confidence = float(parsed.get("confidence", 1.0))
+        return text.strip(), min(max(confidence, 0.0), 1.0)
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        return raw.strip(), 1.0
 
 
-def perform_redo_ocr(img_crop_bytes, lang, qa_feedback=None):
+def redo_ocr_ladder(provider, job_model, use_fallback_models):
+    """The models a cloud OCR redo tries, in order: the same ladder as the batched OCR handler.
+
+    The job's OCR model (chapter or series override, else Settings), else OCR_VLM_MODEL, else the
+    provider's default; then, with fallback on, the global OCR model when it is on the same
+    provider and differs. The old redo walked the whole OCR model list on the global provider,
+    ignoring the chapter's model and the fallback toggle.
+    """
     from worker.config import OCR_CONFIG
 
-    provider = OCR_CONFIG.provider
-    api_key = OCR_CONFIG.resolve_key()
-    model = OCR_CONFIG.vlm_model
+    first = (job_model or OCR_CONFIG.vlm_model or DEFAULT_CLOUD_OCR_MODELS.get(provider, "")).strip()
+    ladder = [first]
+    global_model = (OCR_CONFIG.vlm_model or "").strip()
+    if use_fallback_models and OCR_CONFIG.provider == provider and global_model and global_model != first:
+        ladder.append(global_model)
+    return ladder
+
+
+def perform_redo_ocr(img_crop_bytes, lang, qa_feedback=None, job_data=None):
+    """Re-read one region. ``job_data`` (the redo or QA job) carries the chapter's resolved OCR
+    provider, model, routing strategy and fallback toggle; without it the global OCR settings apply."""
+    from worker.config import OCR_CONFIG
+
+    job_data = job_data or {}
+    provider = (job_data.get("ocrProvider") or OCR_CONFIG.provider or "").strip()
+    api_key = OCR_CONFIG.resolve_key(provider)
+    routing_strategy = job_data.get("routingStrategy") or "lowest-cost"
+    use_fallback = job_data.get("useFallbackModels", True)
+    use_fallback = True if use_fallback is None else bool(use_fallback)
 
     # Try Cloud AI OCR if configured
-    if api_key and provider in ("openai", "openrouter", "gemini", "anthropic"):
-        models_to_try = []
-        if model:
-            models_to_try.append(model)
-        for m in getattr(OCR_CONFIG, "vlm_model_list", []):
-            if m not in models_to_try:
-                models_to_try.append(m)
-        if not models_to_try:
-            models_to_try.append("")
-
-        for current_model in models_to_try:
+    if api_key and provider in CLOUD_OCR_PROVIDERS:
+        for current_model in redo_ocr_ladder(provider, job_data.get("ocrModel"), use_fallback):
             try:
                 logger.debug(
                     f"[OCR Redo] Trying Cloud AI OCR with provider '{provider}' and model '{current_model}'..."
                 )
-                result = try_cloud_ocr(img_crop_bytes, provider, api_key, current_model, qa_feedback)
+                result = try_cloud_ocr(img_crop_bytes, provider, api_key, current_model, qa_feedback, routing_strategy)
                 if result:
                     text, confidence = result
                     if text and is_valid_ocr_text(text):
@@ -382,7 +239,7 @@ def perform_redo_ocr(img_crop_bytes, lang, qa_feedback=None):
     # the same backend selection as process_ocr — RapidOCR on Linux ARM64, PaddleOCR elsewhere.
     local_backend = get_local_ocr_backend()
     _redo_reader = None
-    if not api_key or provider == "paddleocr":
+    if not api_key or provider in ("paddleocr", "local"):
         if local_backend == "rapidocr":
             _redo_reader = model_manager.get_rapid_ocr_reader(lang)
         else:

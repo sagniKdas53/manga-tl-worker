@@ -78,7 +78,9 @@ def process_qa_re_ocr(job_data):
                     crop_bytes = buffer.tobytes()
 
                     qa_feedback = region.get("qaFeedback")
-                    text, confidence = perform_redo_ocr(crop_bytes, region["detectedLanguage"], qa_feedback)
+                    text, confidence = perform_redo_ocr(
+                        crop_bytes, region["detectedLanguage"], qa_feedback, job_data=job_data
+                    )
                     detected_lang = detect_language(text)
 
                     results.append(

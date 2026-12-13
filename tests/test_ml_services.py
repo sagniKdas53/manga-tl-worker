@@ -59,7 +59,7 @@ def test_perform_redo_ocr_paddleocr(mock_ocr_config, mock_model_manager):
     mock_paddle_reader.predict.assert_called_once()
 
 
-@patch("worker.services.ocr.requests.post")
+@patch("worker.services.llm_client.requests.post")
 @patch("worker.config.OCR_CONFIG")
 def test_perform_redo_ocr_cloud(mock_ocr_config, mock_post):
     mock_ocr_config.provider = "openai"
@@ -68,7 +68,9 @@ def test_perform_redo_ocr_cloud(mock_ocr_config, mock_post):
 
     mock_response = MagicMock()
     mock_response.status_code = 200
-    mock_response.json.return_value = {"choices": [{"message": {"content": "Cloud OCR text"}}]}
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": '{"text": "Cloud OCR text", "confidence": 1.0}'}, "finish_reason": "stop"}]
+    }
     mock_post.return_value = mock_response
 
     text, conf = perform_redo_ocr(b"dummy_image_bytes", "en")
