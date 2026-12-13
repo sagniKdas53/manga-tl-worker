@@ -25,6 +25,14 @@ from worker.provider_config import get_config_loader
 
 PINS_ENV = "OPENROUTER_PROVIDER_PINS"
 
+# Google's endpoints on OpenRouter come in tiers (``google-ai-studio/flex``, the standard
+# ``google-ai-studio``, ``google-ai-studio/priority``), all billed to the same key at different
+# prices. A pinned call prefers the tier its Routing Strategy asks for, the cheap one for
+# Lowest Cost and the fast one for Highest Throughput, then the pin's other endpoints, so a model
+# without that tier still runs on the pin. A pin that already names a tier keeps it.
+TIER_BY_STRATEGY = {"lowest-cost": "flex", "highest-throughput": "priority"}
+TIERED_PROVIDERS = frozenset({"google-ai-studio", "google-vertex"})
+
 # Each distinct configuration problem is logged once per worker, not once per call.
 _warned: set[str] = set()
 _warned_lock = threading.Lock()
@@ -83,7 +91,7 @@ def provider_preferences(
     """The ``provider`` block for one OpenRouter call; empty when there is nothing to send.
 
     Pinned: ``only`` the pin, no OpenRouter fallback, no ``sort`` and no host filters (the pin is
-    the host choice). ``require_parameters`` still applies to a schema call, so the pinned host
+    the host choice); on a tiered provider, ``order`` puts the strategy's tier first (TIER_BY_STRATEGY). ``require_parameters`` still applies to a schema call, so the pinned host
     cannot quietly drop the schema. Unpinned: Routing Strategy's ``sort`` plus the host filters,
     unchanged. ``relaxed`` names what a routing 404 has already turned off (LLMClient._relax_routing).
     """
@@ -91,6 +99,11 @@ def provider_preferences(
     provider: dict = {}
     if pin:
         provider = {"only": [pin], "allow_fallbacks": False}
+        tier = TIER_BY_STRATEGY.get(routing_strategy or "")
+        if tier and pin in TIERED_PROVIDERS:
+            # With allow_fallbacks off, OpenRouter tries only the `order` list, in order: the tier,
+            # then the pin's own routing among its endpoints. `only` still rules out every other host.
+            provider["order"] = [f"{pin}/{tier}", pin]
     else:
         if routing_strategy == "lowest-cost":
             provider = {"allow_fallbacks": True, "sort": "price"}
