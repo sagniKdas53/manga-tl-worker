@@ -44,8 +44,11 @@ def _parked_for(provider, unavailable, failed_count, states) -> float:
         stages = state.stages if state is not None else []
         if not stages or any(stage.get("result") != "operational:auth_parked" for stage in stages):
             return 0.0
-        # A pinned model's rejected key parks only its pin, so each route is looked up by model.
-        remaining.extend(provider_park_remaining(provider, stage.get("model")) for stage in stages)
+        # A pinned model's rejected key parks only its pin, and a credential failover runs on
+        # another provider, so each route is looked up under its own provider and model.
+        remaining.extend(
+            provider_park_remaining(stage.get("provider") or provider, stage.get("model")) for stage in stages
+        )
     # The page can run again once any of its routes is free.
     return min(remaining)
 

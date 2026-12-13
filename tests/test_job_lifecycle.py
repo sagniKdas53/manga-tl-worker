@@ -238,6 +238,17 @@ def test_a_page_whose_only_route_is_a_parked_pin_defers(parked_pin):
     assert _parked_for("openrouter", ["a"], 1, states) > 0
 
 
+def test_a_parked_failover_on_another_provider_still_defers(parked_pin):
+    llm_client.PROVIDER_AUTH_FAILURES["gemini"] = time.time() + 60
+    try:
+        region = _state("operational:auth_parked", "operational:auth_parked")
+        region.stages[0]["model"] = "google/pinned"
+        region.stages[1].update(provider="gemini", model="gemini-direct")
+        assert 50 < _parked_for("openrouter", ["a"], 1, {"a": region}) <= 60
+    finally:
+        llm_client.PROVIDER_AUTH_FAILURES.pop("gemini", None)
+
+
 def test_a_page_with_a_route_off_the_parked_pin_does_not_defer(parked_pin):
     region = _state("operational:auth_parked", "operational:auth_parked")
     region.stages[0]["model"] = "google/pinned"
