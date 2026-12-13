@@ -123,6 +123,10 @@ def _slugify(name: str) -> str:
     return "-".join(name.strip().lower().replace("_", " ").split())
 
 
+# OpenRouter display names whose slug isn't the name slugified. Vertex reports itself as "Google".
+_DISPLAY_NAME_SLUGS = {"google": "google-vertex"}
+
+
 def served_by_pin(pin: str, upstream_provider: str) -> bool:
     """Whether OpenRouter's reported host (a display name, "Google AI Studio") is the pinned slug.
 
@@ -131,4 +135,6 @@ def served_by_pin(pin: str, upstream_provider: str) -> bool:
     """
     if not upstream_provider:
         return True
-    return _slugify(upstream_provider) == pin.split("/", 1)[0].strip().lower()
+    served = _slugify(upstream_provider)
+    served = _DISPLAY_NAME_SLUGS.get(served, served)
+    return served == pin.split("/", 1)[0].strip().lower()
