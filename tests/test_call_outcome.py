@@ -148,10 +148,18 @@ def test_a_rate_limit_reports_its_retry_after(mock_post, no_retry_sleep):
 
 
 @patch("worker.services.llm_client.requests.post")
-def test_a_timeout_is_a_deadline(mock_post, no_retry_sleep):
-    mock_post.side_effect = requests.exceptions.Timeout("slow")
+def test_a_connect_timeout_is_a_deadline(mock_post, no_retry_sleep):
+    mock_post.side_effect = requests.exceptions.ConnectTimeout("slow")
     outcome = LLMClient(provider="openrouter", api_key="k", model="m").call([{"role": "user", "content": "Hi"}])
     assert outcome.kind == OPERATIONAL and outcome.cause == "deadline"
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_read_timeout_is_an_uncertain_delivery(mock_post, no_retry_sleep):
+    mock_post.side_effect = requests.exceptions.ReadTimeout("slow")
+    outcome = LLMClient(provider="openrouter", api_key="k", model="m").call([{"role": "user", "content": "Hi"}])
+    assert outcome.kind == OPERATIONAL and outcome.cause == "delivery_uncertain" and outcome.dispatched
+    assert mock_post.call_count == 1
 
 
 @patch("worker.services.llm_client.requests.post")
