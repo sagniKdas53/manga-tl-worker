@@ -203,3 +203,43 @@ def test_anything_else_fails_the_ordinary_way(parked_provider, unavailable, fail
 
 def test_no_deferral_once_the_park_has_lapsed():
     assert _parked_for("openrouter", ["a"], 1, {"a": _state("operational:auth_parked")}) == 0.0
+
+
+@pytest.fixture
+def parked_pin(monkeypatch):
+    """A rejected BYOK key parks only its pin, not the whole of OpenRouter."""
+    from worker.services import provider_pins
+
+    monkeypatch.setenv(provider_pins.PINS_ENV, '{"google/pinned": "google-ai-studio"}')
+    llm_client.PROVIDER_AUTH_FAILURES["openrouter|pin:google-ai-studio"] = time.time() + 120
+    try:
+        yield
+    finally:
+        llm_client.PROVIDER_AUTH_FAILURES.pop("openrouter|pin:google-ai-studio", None)
+
+
+def _state_on(model, *results):
+    region = _state(*results)
+    for stage in region.stages:
+        stage["model"] = model
+    return region
+
+
+def test_a_parked_pin_counts_for_its_model_only(parked_pin):
+    assert 110 < provider_park_remaining("openrouter", "google/pinned") <= 120
+    assert provider_park_remaining("openrouter", "google/unpinned") == 0.0
+    assert provider_park_remaining("openrouter") == 0.0
+    # A pin is an OpenRouter routing rule: the same model ID on a direct provider is not pinned.
+    assert provider_park_remaining("gemini", "google/pinned") == 0.0
+
+
+def test_a_page_whose_only_route_is_a_parked_pin_defers(parked_pin):
+    states = {"a": _state_on("google/pinned", "operational:auth_parked")}
+    assert _parked_for("openrouter", ["a"], 1, states) > 0
+
+
+def test_a_page_with_a_route_off_the_parked_pin_does_not_defer(parked_pin):
+    region = _state("operational:auth_parked", "operational:auth_parked")
+    region.stages[0]["model"] = "google/pinned"
+    region.stages[1]["model"] = "google/unpinned"
+    assert _parked_for("openrouter", ["a"], 1, {"a": region}) == 0.0

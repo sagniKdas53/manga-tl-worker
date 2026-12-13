@@ -107,7 +107,7 @@ def _rate_limited_now(provider, model=None) -> bool:
     the model being slow."""
     if not provider:
         return False
-    return is_cooling_down(provider, model) or provider_park_remaining(provider) > 0
+    return is_cooling_down(provider, model) or provider_park_remaining(provider, model) > 0
 
 
 def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
