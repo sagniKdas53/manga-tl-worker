@@ -286,11 +286,20 @@ COOLDOWN_MAX_SECONDS = 120.0
 AUTH_FAILURE_COOLDOWN_SECONDS = 300.0
 
 
-def provider_park_remaining(provider: str | None) -> float:
-    """Seconds until a parked provider's key may be tried again; 0 when it is not parked."""
+def provider_park_remaining(provider: str | None, model: str | None = None) -> float:
+    """Seconds until a parked provider's key may be tried again; 0 when it is not parked.
+
+    With a model pinned on OpenRouter, a rejected BYOK key parks only that pin
+    (``openrouter|pin:<slug>``, see ``LLMClient``), so the pin's park counts too.
+    """
     if not provider:
         return 0.0
-    return max(0.0, PROVIDER_AUTH_FAILURES.get(provider.lower().strip(), 0.0) - time.time())
+    key = provider.lower().strip()
+    until = PROVIDER_AUTH_FAILURES.get(key, 0.0)
+    pin = pin_for(model) if model and key == "openrouter" else None
+    if pin:
+        until = max(until, PROVIDER_AUTH_FAILURES.get(f"{key}|pin:{pin}", 0.0))
+    return max(0.0, until - time.time())
 
 
 class ProviderParked(Exception):

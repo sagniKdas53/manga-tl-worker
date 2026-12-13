@@ -38,12 +38,16 @@ def _parked_for(provider, unavailable, failed_count, states) -> float:
     """
     if not unavailable or len(unavailable) != failed_count:
         return 0.0
+    remaining = []
     for rid in unavailable:
         state = states.get(rid)
         stages = state.stages if state is not None else []
         if not stages or any(stage.get("result") != "operational:auth_parked" for stage in stages):
             return 0.0
-    return provider_park_remaining(provider)
+        # A pinned model's rejected key parks only its pin, so each route is looked up by model.
+        remaining.extend(provider_park_remaining(provider, stage.get("model")) for stage in stages)
+    # The page can run again once any of its routes is free.
+    return min(remaining)
 
 
 def process_translation(job_data):
