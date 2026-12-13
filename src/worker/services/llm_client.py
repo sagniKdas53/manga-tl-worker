@@ -315,17 +315,17 @@ class ProviderParked(Exception):
         self.retry_after = retry_after
 
 
-def is_provider_auth_parked(provider: str | None) -> bool:
+def is_provider_auth_parked(provider: str | None, model: str | None = None) -> bool:
     """True while a provider's key is known-rejected and calls to it short-circuit.
+
+    With ``model``, a parked OpenRouter pin for that model counts too (``provider_park_remaining``).
 
     Callers use this to decide whether falling back across a provider boundary is warranted.
     Normally it is not — a chapter pinned to a provider presumably wants that provider — but a
     pinned provider parked here will refuse every request until the cooldown lapses, so staying
     on it means failing the whole chapter rather than degrading to a working one.
     """
-    if not provider:
-        return False
-    return time.time() < PROVIDER_AUTH_FAILURES.get(provider.lower().strip(), 0.0)
+    return provider_park_remaining(provider, model) > 0
 
 
 def cooldown_key(provider: str, model: str | None = None) -> str:
