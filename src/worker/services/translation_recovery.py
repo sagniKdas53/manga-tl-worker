@@ -125,13 +125,14 @@ def eligible_alternate(
 ) -> tuple[str, str] | None:
     """The first distinct eligible refusal alternate for a model on ``provider``, or None.
 
-    Eligible: fallbacks on, the provider not parked, and a model other than ``declined_model``.
+    Eligible: fallbacks on, the provider not parked, and a model other than ``declined_model``
+    whose own route is not parked (a pinned model's rejected BYOK key parks only its pin).
     The list sets preference, not permission: only this one is ever used for a region.
     """
     if not use_fallback_models or is_provider_auth_parked(provider):
         return None
     for model in alternates:
-        if model != declined_model:
+        if model != declined_model and not is_provider_auth_parked(provider, model):
             return (provider, model)
     return None
 
