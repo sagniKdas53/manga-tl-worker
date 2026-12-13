@@ -493,7 +493,13 @@ class Ladder:
         if request.stage == INITIAL and not region.initial:
             region.initial = result.split(":", 1)[0]
         region.stages.append(
-            {"stage": request.stage, "model": request.model[1], "context": request.mode, "result": result}
+            {
+                "stage": request.stage,
+                "provider": request.model[0],
+                "model": request.model[1],
+                "context": request.mode,
+                "result": result,
+            }
         )
 
     def _decline(self, region: Region, request: Request) -> None:
