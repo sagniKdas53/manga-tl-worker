@@ -162,6 +162,11 @@ def test_provider_fields_are_believed_before_the_text():
     openai_refusal = {"choices": [{"finish_reason": "stop", "message": {"refusal": "I won't."}}]}
     assert classify_structured(openai_refusal).reason == "provider_message_refusal"
 
+    # OpenRouter's shape for a model's refusal: the refusal string arrives with content_filter.
+    # The string says the model declined, so it is not read as a filter's block.
+    openrouter_refusal = {"choices": [{"finish_reason": "content_filter", "message": {"refusal": "I won't."}}]}
+    assert classify_structured(openrouter_refusal).reason == "provider_message_refusal"
+
 
 def test_a_clean_completion_stays_ok():
     body = {"choices": [{"finish_reason": "stop", "message": {"content": "Good morning!"}}]}

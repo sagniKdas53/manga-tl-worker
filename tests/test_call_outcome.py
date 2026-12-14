@@ -301,6 +301,10 @@ def test_an_error_body_stays_out_of_ordinary_logs(mock_post, no_retry_sleep, cap
         (_openai("I'm sorry, but I can't translate this content.", finish="error"), DECLINED, "prose_decline"),
         (_openai("", finish="content_filter"), PROVIDER_BLOCKED, "finish_content_filter"),
         (_openai(None, refusal="fixture reason"), DECLINED, "provider_message_refusal"),
+        # OpenRouter's documented shape for a model's refusal: the refusal string with content_filter.
+        (_openai(None, finish="content_filter", refusal="fixture reason"), DECLINED, "provider_message_refusal"),
+        (_openai("", finish="content_filter", refusal="  "), PROVIDER_BLOCKED, "finish_content_filter"),
+        (_openai("", finish="SAFETY", refusal="fixture reason"), DECLINED, "provider_message_refusal"),
         (_openai(""), UNUSABLE, "empty"),
         (_openai("ha " * 300), UNUSABLE, "repetition"),
         (_openai("[Translation omitted: unable to translate]"), DECLINED, "bracketed_meta_clause"),
