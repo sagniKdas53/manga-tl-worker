@@ -317,6 +317,13 @@ def test_an_in_body_error_message_stays_out_of_ordinary_logs(mock_post, no_retry
     assert not any(SENTINEL in m for m in ordinary)
 
 
+@patch("worker.services.llm_client.requests.post")
+def test_an_in_body_refusal_keeps_its_stated_reason(mock_post, no_retry_sleep):
+    body = {"error": {"code": 403, "message": "fixture reason", "metadata": {"error_type": "refusal"}}}
+    outcome = _call(mock_post, _ok_body(body))
+    assert outcome.kind == DECLINED and outcome.reason_text == "fixture reason"
+
+
 # --- classification of a 200 ---------------------------------------------------------------
 
 
@@ -337,10 +344,28 @@ def test_an_in_body_error_message_stays_out_of_ordinary_logs(mock_post, no_retry
         # An error inside the 200 body is read like an HTTP error body.
         (_choice_error("content_policy_violation"), PROVIDER_BLOCKED, "content_policy_violation"),
         (_choice_error("refusal"), DECLINED, "provider_error_refusal"),
-        (_choice_error("server", content='{"translations": [{"id": "a"'), UNUSABLE, "error"),
+        (_choice_error("invalid_request", content='{"translations": [{"id": "a"'), UNUSABLE, "error_invalid_request"),
         (_top_error("content_policy_violation"), PROVIDER_BLOCKED, "content_policy_violation"),
         (_top_error("refusal"), DECLINED, "provider_error_refusal"),
-        (_top_error("provider_unavailable"), UNUSABLE, "error"),
+        # The provider failing mid-generation is operational, as it would be over HTTP.
+        (_choice_error("server", content='{"translations": [{"id": "a"'), OPERATIONAL, "upstream_server"),
+        (_top_error("provider_unavailable"), OPERATIONAL, "upstream_provider_unavailable"),
+        (_top_error("provider_overloaded"), OPERATIONAL, "upstream_provider_overloaded"),
+        (_top_error("rate_limit_exceeded"), OPERATIONAL, "rate_limited"),
+        (_top_error("timeout"), OPERATIONAL, "upstream_timeout"),
+        # A null message is an empty one, not a crash; an empty or null error is no error.
+        (_ok_body({"choices": [{"message": None, "finish_reason": "error"}]}), UNUSABLE, "error"),
+        (_ok_body({"choices": [{"message": None, "finish_reason": "stop"}]}), UNUSABLE, "empty"),
+        (
+            _ok_body({"choices": [{"message": {"content": "Hello"}, "finish_reason": "stop", "error": {}}]}),
+            PRODUCED,
+            "",
+        ),
+        (
+            _ok_body({"choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}], "error": None}),
+            PRODUCED,
+            "",
+        ),
         (_openai("ha " * 300), UNUSABLE, "repetition"),
         (_openai("[Translation omitted: unable to translate]"), DECLINED, "bracketed_meta_clause"),
         (_openai("[Illegible]"), UNREADABLE, "bracketed_illegible"),
