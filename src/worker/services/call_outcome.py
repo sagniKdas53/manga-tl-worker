@@ -243,7 +243,8 @@ class CallOutcome:
 def classify_response(response, *, provider: str, model: str, expected_json: bool) -> CallOutcome:
     """Classify a parsed reply before anything parses or heals its content.
 
-    Order matters (plan section 3, "Validation order"): an explicit provider block first; then an
+    Order matters (plan section 3, "Validation order"): an explicit provider block first (unless
+    the model's own ``message.refusal`` came with it, which is a decline); then an
     explicit model refusal or unambiguous decline, which may explain ``finish=error``; then any
     unusable finish, even with plausible text or valid-looking JSON; then empty and degenerate
     output; only then the content's own shape.
@@ -260,7 +261,10 @@ def classify_response(response, *, provider: str, model: str, expected_json: boo
         "completion_tokens": response.completion_tokens,
         "response": response,
     }
-    if finish_key in BLOCK_FINISHES or response.refusal_reason == "provider_content_filter":
+    # The model's own refusal string wins over the finish: OpenRouter sends message.refusal with
+    # finish_reason "content_filter", and that is the model declining, not a filter's block.
+    message_refusal = response.refused and response.refusal_reason == "provider_message_refusal"
+    if not message_refusal and (finish_key in BLOCK_FINISHES or response.refusal_reason == "provider_content_filter"):
         return CallOutcome(PROVIDER_BLOCKED, cause=f"finish_{finish_key or 'content_filter'}", **base)
     if response.refused:
         return CallOutcome(
