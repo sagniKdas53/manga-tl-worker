@@ -202,18 +202,21 @@ def classify_structured(data, *, finish_reason="", expected_json=False, content=
             category = str(details.get("category") or "")
         return Verdict(REFUSED, "provider_stop_reason", category)
 
-    # OpenAI shape: a content filter, or an explicit refusal string on the message.
+    # OpenAI shape: an explicit refusal string on the message, or a content filter. The refusal
+    # string is read first: OpenRouter sends a model's refusal as message.refusal *with*
+    # finish_reason "content_filter", and that is the model declining (a decline the ladder may
+    # route), not a filter blocking the request (which stops the region).
     choices = body.get("choices")
     if isinstance(choices, list) and choices:
         first = choices[0] if isinstance(choices[0], dict) else {}
-        reason = str(first.get("finish_reason") or "")
-        if reason.strip().lower() == "content_filter":
-            return Verdict(REFUSED, "provider_content_filter")
         message = first.get("message")
         if isinstance(message, dict):
             refusal = message.get("refusal")
             if isinstance(refusal, str) and refusal.strip():
                 return Verdict(REFUSED, "provider_message_refusal")
+        reason = str(first.get("finish_reason") or "")
+        if reason.strip().lower() == "content_filter":
+            return Verdict(REFUSED, "provider_content_filter")
 
     if isinstance(finish_reason, str) and finish_reason.strip().lower() == "content_filter":
         return Verdict(REFUSED, "provider_content_filter")
