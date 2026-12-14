@@ -30,6 +30,7 @@ from worker.services.call_outcome import (
     PROVIDER_BLOCKED,
     CallOutcome,
     classify_response,
+    error_message,
     is_refusal_error,
     policy_code,
 )
@@ -140,8 +141,10 @@ class ModelRefusalError(PermanentAPIError):
     and the provider is not parked. Before this, the 403 it arrives as was read as a rejected key.
     """
 
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(self, message: str, status_code: int | None = None, reason: str = ""):
         super().__init__(message, status_code=status_code, cause="provider_error_refusal")
+        # The error's own message: the stated reason the Reader shows. Never logged.
+        self.reason = reason
 
 
 def is_content_refusal(body: str) -> bool:
@@ -549,6 +552,7 @@ class LLMClient:
                 model=self.model,
                 dispatched=True,
                 status_code=e.status_code,
+                reason_text=e.reason,
             )
         except ContentRefusedError as e:
             # A verdict on this request. No retry, no schema step-down, no auth park.
@@ -806,7 +810,9 @@ class LLMClient:
                 # about this request, so it must not reach the step-down or park the provider.
                 if is_refusal_error(response.text):
                     raise ModelRefusalError(
-                        f"Model refused ({response.status_code}, refusal)", status_code=response.status_code
+                        f"Model refused ({response.status_code}, refusal)",
+                        status_code=response.status_code,
+                        reason=error_message(response.text),
                     )
 
             # Settling the output format is not a transient failure, so it does not spend one of the
