@@ -261,6 +261,10 @@ def classify_response(response, *, provider: str, model: str, expected_json: boo
         "completion_tokens": response.completion_tokens,
         "response": response,
     }
+    blocked_code = getattr(response, "blocked_code", "") or ""
+    if blocked_code:
+        # A policy code on an error inside the 200 body: the same verdict as on an HTTP error.
+        return CallOutcome(PROVIDER_BLOCKED, cause=blocked_code, **base)
     # The model's own refusal string wins over the finish: OpenRouter sends message.refusal with
     # finish_reason "content_filter", and that is the model declining, not a filter's block.
     message_refusal = response.refused and response.refusal_reason == "provider_message_refusal"

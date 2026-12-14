@@ -66,6 +66,24 @@ def _openai(content, finish="stop", **message):
     return MagicMock(status_code=200, json=MagicMock(return_value=body), text=json.dumps(body), headers={})
 
 
+def _ok_body(body):
+    """A 200 whose body is ``body`` as given, with the usage every classified reply carries."""
+    body = {"id": "gen-1", "model": "m-resolved", **body}
+    body.setdefault("usage", {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60})
+    return MagicMock(status_code=200, json=MagicMock(return_value=body), text=json.dumps(body), headers={})
+
+
+def _choice_error(error_type_value, content=""):
+    """OpenRouter's non-streaming shape for an error after generation began: on the choice."""
+    error = {"code": 502, "message": "Provider error", "metadata": {"error_type": error_type_value}}
+    return _ok_body({"choices": [{"message": {"content": content}, "finish_reason": "error", "error": error}]})
+
+
+def _top_error(error_type_value):
+    """...and with no choices at all: only a top-level error beside the id."""
+    return _ok_body({"error": {"code": 502, "message": "Provider error", "metadata": {"error_type": error_type_value}}})
+
+
 def _error(status, body, headers=None):
     text = body if isinstance(body, str) else json.dumps(body)
     return MagicMock(status_code=status, text=text, headers=headers or {})
@@ -247,6 +265,16 @@ def test_an_error_body_stays_out_of_ordinary_logs(mock_post, no_retry_sleep, cap
     assert ordinary and not any(SENTINEL in m for m in ordinary)
 
 
+@patch("worker.services.llm_client.requests.post")
+def test_an_in_body_error_message_stays_out_of_ordinary_logs(mock_post, no_retry_sleep, caplog):
+    caplog.set_level(logging.INFO, logger="worker")
+    body = {"error": {"code": 502, "message": f"echo of the request: {SENTINEL}", "metadata": {"error_type": "server"}}}
+    _call(mock_post, _ok_body(body))
+    ordinary = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    assert any("error_type=server" in m for m in ordinary)
+    assert not any(SENTINEL in m for m in ordinary)
+
+
 # --- classification of a 200 ---------------------------------------------------------------
 
 
@@ -264,6 +292,13 @@ def test_an_error_body_stays_out_of_ordinary_logs(mock_post, no_retry_sleep, cap
         (_openai("", finish="content_filter", refusal="  "), PROVIDER_BLOCKED, "finish_content_filter"),
         (_openai("", finish="SAFETY", refusal="fixture reason"), DECLINED, "provider_message_refusal"),
         (_openai(""), UNUSABLE, "empty"),
+        # An error inside the 200 body is read like an HTTP error body.
+        (_choice_error("content_policy_violation"), PROVIDER_BLOCKED, "content_policy_violation"),
+        (_choice_error("refusal"), DECLINED, "provider_error_refusal"),
+        (_choice_error("server", content='{"translations": [{"id": "a"'), UNUSABLE, "error"),
+        (_top_error("content_policy_violation"), PROVIDER_BLOCKED, "content_policy_violation"),
+        (_top_error("refusal"), DECLINED, "provider_error_refusal"),
+        (_top_error("provider_unavailable"), UNUSABLE, "error"),
         (_openai("ha " * 300), UNUSABLE, "repetition"),
         (_openai("[Translation omitted: unable to translate]"), DECLINED, "bracketed_meta_clause"),
         (_openai("[Illegible]"), UNREADABLE, "bracketed_illegible"),
