@@ -215,18 +215,29 @@ class RecoveryLedger:
             bucket[stage] = bucket.get(stage, 0) + 1
 
     def charge(self, stage: str, call) -> None:
-        """Add one dispatched call's cost to its stage. A call with no known cost (its reply was
-        lost, the adapter raised, cost reporting is off) is counted as unpriced, never as free."""
+        """Add one dispatched call's cost to its stage.
+
+        A reply that came back carries its cost (``LLMResponse.cost``, BYOK included); one that
+        carries none (cost reporting off, an unpriced provider) is counted as unpriced, never as
+        free. So is a reply lost in flight, or an adapter that raised, since either may have been
+        billed. A request the provider rejected over HTTP (a block, a 403 refusal, a 4xx or 5xx, a
+        rate limit) generated nothing and costs nothing.
+        """
         if not isinstance(call, CallOutcome) or not call.dispatched:
             return
-        cost = getattr(call.response, "cost", None) if call.response is not None else None
+        if call.response is not None:
+            cost = getattr(call.response, "cost", None)
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                usd, unpriced = float(cost), 0
+            else:
+                usd, unpriced = 0.0, 1
+        else:
+            usd, unpriced = 0.0, int(call.cause in (DELIVERY_UNCERTAIN, "exception"))
         with self.lock:
             entry = self.spend.setdefault(stage, {"calls": 0, "usd": 0.0, "unpriced": 0})
             entry["calls"] += 1
-            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-                entry["usd"] += float(cost)
-            else:
-                entry["unpriced"] += 1
+            entry["usd"] += usd
+            entry["unpriced"] += unpriced
 
 
 @dataclass
@@ -620,7 +631,9 @@ class Ladder:
                 stage: {"calls": entry["calls"], "usd": round(entry["usd"], 8), "unpriced": entry["unpriced"]}
                 for stage, entry in self.ledger.spend.items()
             }
-            recovery = [entry for stage, entry in spend.items() if stage != INITIAL]
+            # Refusal and format recovery only: a credential failover re-sends the first pass on
+            # another key, which says nothing about what refusals cost.
+            recovery = [entry for stage, entry in spend.items() if stage not in (INITIAL, CREDENTIAL_FAILOVER)]
             return {
                 "initialDeclines": initial_declines,
                 "batchDeclines": len(self.ledger.batch_declines),
@@ -629,8 +642,9 @@ class Ladder:
                 "skippedRungs": dict(self.ledger.skipped),
                 "recoveries": recoveries,
                 "notRecoveredCauses": not_recovered_causes,
-                # Spend by stage; every stage after the first pass is recovery. "unpriced" counts
-                # dispatched calls whose cost is not known here (a lost reply may still be billed).
+                # Spend by stage. recoverySpendUsd sums the refusal and format recovery stages (not
+                # the first pass, not a credential failover). "unpriced" counts dispatched calls
+                # that may have been billed but whose cost is not known here.
                 "spendByStage": spend,
                 "recoverySpendUsd": round(sum(entry["usd"] for entry in recovery), 8),
                 "recoveryUnpricedCalls": sum(entry["unpriced"] for entry in recovery),

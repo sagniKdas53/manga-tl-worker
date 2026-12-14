@@ -4,6 +4,7 @@ Each case scripts what the primary P and the refusal alternate F answer, and ass
 in order: model and context mode. Source texts are made-up filler.
 """
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from tests.redo_models import REFUSE, scripted_redo
 from worker.handlers.redo import NO_ALTERNATE, process_region_redo
 from worker.services.call_outcome import OPERATIONAL, CallOutcome
+from worker.services.llm_client import LLMResponse
 
 PAGE = {
     "id": "img-1",
@@ -64,6 +66,33 @@ def test_default_redo_takes_the_decline_path(backend):
     assert payload["modelIdentifier"] == "openrouter/F"
     assert payload["contextMode"] == "bare"
     assert payload["recovery"]["recoveries"]["same_alternate_bare"] == 1
+
+
+def _priced(text, cost, *, refuse=False):
+    """A plan value: a 200 carrying a real LLMResponse with ``cost``."""
+
+    def answer(outcome):
+        item = {"id": "r1", "translation": "", "refused": True} if refuse else {"id": "r1", "translation": text}
+        outcome["call"] = CallOutcome(
+            "produced", model="", dispatched=True, response=LLMResponse(content="", cost=cost)
+        )
+        return json.dumps({"translations": [item]})
+
+    return answer
+
+
+def test_a_redo_reports_what_its_recovery_cost(backend):
+    plan = {
+        ("P", "full"): _priced("", 0.002, refuse=True),
+        ("F", "full"): _priced("Filler line.", 0.0005),
+    }
+    with scripted_redo(plan) as models:
+        process_region_redo(_job())
+    assert models.asked == [("P", "full"), ("F", "full")]
+    recovery = _callback(backend)["recovery"]
+    assert recovery["spendByStage"]["initial"]["usd"] == 0.002
+    assert recovery["recoverySpendUsd"] == 0.0005
+    assert recovery["recoveryUnpricedCalls"] == 0
 
 
 def test_default_redo_sends_page_context(backend):

@@ -7,15 +7,16 @@ model, context mode, and which regions were asked for. Source texts are made-up 
 """
 
 import json
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from worker.services.call_outcome import DECLINED, OPERATIONAL, PROVIDER_BLOCKED, UNUSABLE, CallOutcome
+from worker.services.llm_client import LLMResponse
 from worker.services.translation_recovery import (
     ALTERNATE_BARE,
     ALTERNATE_CONTEXT,
+    CREDENTIAL_FAILOVER,
     FORMAT_BARE,
     INITIAL,
     ORDINARY_ALTERNATE,
@@ -82,7 +83,10 @@ class Script:
                 LOST: (OPERATIONAL, "delivery_uncertain"),
                 TRUNCATED: (UNUSABLE, "truncated"),
             }[behaviour]
-            response = SimpleNamespace(cost=self.costs[model]) if model in self.costs and behaviour != LOST else None
+            # A 200 that declined or was cut short carries a reply (and its cost); an HTTP block, a
+            # timeout and a lost reply carry none.
+            replied = behaviour in (WHOLE_DECLINE, TRUNCATED)
+            response = self._response(model) if replied else None
             outcome["call"] = CallOutcome(kind, cause=cause, model=model, dispatched=True, response=response)
             return None
         items = []
@@ -100,10 +104,12 @@ class Script:
             elif what == ECHO:
                 item["translation"] = SOURCES[rid]
             items.append(item)
-        response = SimpleNamespace(cost=self.costs.get(model), content="")
-        outcome["call"] = CallOutcome("produced", model=model, dispatched=True, response=response)
+        outcome["call"] = CallOutcome("produced", model=model, dispatched=True, response=self._response(model))
         outcome["answeredBy"] = ("openrouter", model)
         return json.dumps({"translations": items})
+
+    def _response(self, model):
+        return LLMResponse(content="", model=model, provider="openrouter", cost=self.costs.get(model))
 
     def batch(self, regions, model, outcome):
         return self._reply(model[1], "full", [r["id"] for r in regions], outcome)
@@ -182,6 +188,49 @@ def test_a_call_with_no_known_cost_is_unpriced_not_free():
     metrics = ladder.metrics()
     assert metrics["spendByStage"][ALTERNATE_CONTEXT] == {"calls": 1, "usd": 0.0, "unpriced": 1}
     assert metrics["recoverySpendUsd"] == 0.0 and metrics["recoveryUnpricedCalls"] == 1
+
+
+def test_an_http_rejection_costs_nothing_and_is_not_unpriced():
+    # F's request is blocked over HTTP: nothing was generated, so nothing was billed.
+    script = Script({("P", "full"): INITIAL_PAGE, ("F", "full"): BLOCK}, costs={"P": 0.002, "F": 0.0005})
+    ladder = _ladder(script)
+    ladder.run()
+    metrics = ladder.metrics()
+    assert metrics["spendByStage"][ALTERNATE_CONTEXT] == {"calls": 1, "usd": 0.0, "unpriced": 0}
+    assert metrics["recoveryUnpricedCalls"] == 0
+
+
+def test_a_reply_without_a_cost_is_unpriced():
+    # F answered, but its provider reported no cost (and none could be estimated).
+    script = Script({("P", "full"): INITIAL_PAGE, ("F", "full"): {}}, costs={"P": 0.002})
+    ladder = _ladder(script)
+    ladder.run()
+    metrics = ladder.metrics()
+    assert metrics["spendByStage"][ALTERNATE_CONTEXT] == {"calls": 1, "usd": 0.0, "unpriced": 1}
+    assert metrics["recoveryUnpricedCalls"] == 1
+
+
+def test_a_credential_failover_is_not_recovery_spend():
+    script = Script({}, costs={"G": 0.003})
+
+    def reply(model, mode, ids, outcome):
+        script.calls.append((model, mode, tuple(ids)))
+        if model == "P":
+            outcome["call"] = CallOutcome(OPERATIONAL, cause="auth_rejected", model=model, dispatched=True)
+            return None
+        outcome["call"] = CallOutcome("produced", model=model, dispatched=True, response=script._response(model))
+        outcome["answeredBy"] = ("gemini", model)
+        return json.dumps({"translations": [{"id": rid, "translation": f"Line {rid}."} for rid in ids]})
+
+    script._reply = reply
+    ladder = _ladder(script, failover=lambda: ("gemini", "G"))
+    ladder.run()
+    metrics = ladder.metrics()
+    assert metrics["spendByStage"] == {
+        INITIAL: {"calls": 1, "usd": 0.0, "unpriced": 0},
+        CREDENTIAL_FAILOVER: {"calls": 1, "usd": 0.003, "unpriced": 0},
+    }
+    assert metrics["recoverySpendUsd"] == 0.0, "a failover re-sends the first pass; it is not refusal recovery"
 
 
 def test_a_clean_page_has_no_recovery_spend():
