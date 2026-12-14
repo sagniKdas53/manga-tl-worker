@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from worker.services import llm_client
+from worker.services import llm_client, provider_pins
 from worker.services.call_outcome import (
     DECLINED,
     OPERATIONAL,
@@ -20,11 +20,15 @@ from worker.services.call_outcome import (
     PROVIDER_BLOCKED,
     UNREADABLE,
     UNUSABLE,
+    error_message,
+    error_type,
+    is_refusal_error,
     looks_degenerate,
     policy_code,
 )
 from worker.services.llm_client import LLMClient
 from worker.services.translation import try_cloud_ai, try_cloud_ai_vision, try_cloud_ai_vision_batch
+from worker.services.translation_recovery import eligible_alternate
 
 SCHEMA = {"type": "object", "properties": {"translations": {"type": "array"}}, "required": ["translations"]}
 SENTINEL = "zxq-sentinel-7731"
@@ -95,6 +99,40 @@ def test_policy_code_reads_structured_fields_only():
     assert policy_code(json.dumps(moderation)) == "moderation_flagged"
 
 
+# OpenRouter's normalised error shapes (openrouter.ai/docs/api-reference/errors): a typed
+# error_type in metadata, beside a numeric code that matches the HTTP status.
+REFUSAL_403 = {"error": {"code": 403, "message": "Provider returned error", "metadata": {"error_type": "refusal"}}}
+FILTER_403 = {
+    "error": {"code": 403, "message": "Provider returned error", "metadata": {"error_type": "content_policy_violation"}}
+}
+DENIED_403 = {"error": {"code": 403, "message": "Forbidden", "metadata": {"error_type": "permission_denied"}}}
+
+
+def test_error_type_reads_openrouters_typed_code():
+    assert error_type(json.dumps(REFUSAL_403)) == "refusal"
+    assert error_type(REFUSAL_403["error"]) == "refusal", "an already parsed error object works too"
+    # The Anthropic-shaped endpoint puts it beside the native type.
+    assert error_type('{"error":{"type":"permission_error","error_type":"Refusal"}}') == "refusal"
+    assert error_type('{"error":{"code":403,"message":"refusal"}}') == "", "never read from prose"
+    assert error_type("Forbidden") == "" and error_type("") == "" and error_type(None) == ""
+    assert is_refusal_error(json.dumps(REFUSAL_403))
+    assert not is_refusal_error(json.dumps(FILTER_403))
+
+
+def test_policy_code_reads_openrouters_error_type():
+    assert policy_code(json.dumps(FILTER_403)) == "content_policy_violation"
+    assert policy_code(json.dumps(REFUSAL_403)) == "", "a model's refusal is a decline, not a policy block"
+    assert policy_code(json.dumps(DENIED_403)) == ""
+    # The upstream provider's own code, passed through by OpenRouter.
+    passthrough = {"error": {"code": 400, "metadata": {"error_type": "invalid_request", "provider_code": "SAFETY"}}}
+    assert policy_code(json.dumps(passthrough)) == "SAFETY"
+
+
+def test_error_message_is_the_stated_reason():
+    assert error_message(json.dumps(REFUSAL_403)) == "Provider returned error"
+    assert error_message('{"error":{"message":null}}') == "" and error_message("Forbidden") == ""
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -121,6 +159,75 @@ def test_a_marked_403_is_a_block_and_does_not_park_the_provider(mock_post, no_re
     assert not llm_client.is_provider_auth_parked("openrouter"), "a block is about the request, not the key"
     # The next, clean request still goes out.
     assert _call(mock_post, _openai("Hello")).kind == PRODUCED
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_refusal_403_is_a_decline_and_does_not_park_the_provider(mock_post, no_retry_sleep):
+    outcome = _call(mock_post, _error(403, REFUSAL_403), schema=SCHEMA)
+    assert outcome.kind == DECLINED and outcome.cause == "provider_error_refusal"
+    assert outcome.dispatched and outcome.status_code == 403
+    assert mock_post.call_count == 1, "no retry and no schema step-down"
+    assert not llm_client.is_provider_auth_parked("openrouter"), "a refusal is about the request, not the key"
+    # The refusal ladder can still pick an alternate on the same provider ...
+    assert eligible_alternate("openrouter", "m", ["m", "m2"], True) == ("openrouter", "m2")
+    # ... and the next request still goes out.
+    assert _call(mock_post, _openai("Hello")).kind == PRODUCED
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_refusal_403_keeps_its_stated_reason(mock_post, no_retry_sleep):
+    body = {"error": {"code": 403, "message": "fixture reason", "metadata": {"error_type": "refusal"}}}
+    outcome = _call(mock_post, _error(403, body))
+    assert outcome.kind == DECLINED and outcome.reason_text == "fixture reason"
+    assert "fixture reason" not in repr(outcome), "the reason stays out of reprs and logs"
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_refusal_403_on_a_pinned_model_parks_neither_the_pin_nor_the_provider(mock_post, no_retry_sleep, monkeypatch):
+    monkeypatch.setenv(provider_pins.PINS_ENV, json.dumps({"m": "google-ai-studio"}))
+    mock_post.return_value = _error(403, REFUSAL_403)
+    client = LLMClient(provider="openrouter", api_key="k", model="m")
+    assert client.pin == "google-ai-studio"
+    outcome = client.call([{"role": "user", "content": "Hi"}])
+    assert outcome.kind == DECLINED and outcome.cause == "provider_error_refusal"
+    assert not llm_client.PROVIDER_AUTH_FAILURES, "neither the pin's key nor the provider is parked"
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_403_carrying_both_a_refusal_and_a_policy_code_is_a_block(mock_post, no_retry_sleep):
+    body = {
+        "error": {
+            "code": 403,
+            "message": "Provider returned error",
+            "metadata": {"error_type": "refusal", "raw": json.dumps({"error": {"code": "PROHIBITED_CONTENT"}})},
+        }
+    }
+    outcome = _call(mock_post, _error(403, body))
+    assert outcome.kind == PROVIDER_BLOCKED and outcome.cause == "PROHIBITED_CONTENT", "the block wins"
+    assert not llm_client.is_provider_auth_parked("openrouter")
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_refusal_403_reaches_the_ladder_as_a_refused_verdict(mock_post, no_retry_sleep):
+    mock_post.return_value = _error(403, REFUSAL_403)
+    outcome = {}
+    assert try_cloud_ai("openrouter", "k", "m", "prompt", SCHEMA, outcome=outcome) is None
+    assert outcome["verdict"].refused and outcome["verdict"].reason == "provider_error_refusal"
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_content_filter_403_is_a_block_and_does_not_park_the_provider(mock_post, no_retry_sleep):
+    outcome = _call(mock_post, _error(403, FILTER_403))
+    assert outcome.kind == PROVIDER_BLOCKED and outcome.cause == "content_policy_violation"
+    assert mock_post.call_count == 1
+    assert not llm_client.is_provider_auth_parked("openrouter")
+
+
+@patch("worker.services.llm_client.requests.post")
+def test_a_permission_denied_403_still_parks_the_provider(mock_post, no_retry_sleep):
+    outcome = _call(mock_post, _error(403, DENIED_403))
+    assert outcome.kind == OPERATIONAL and outcome.cause == "auth_rejected"
+    assert llm_client.is_provider_auth_parked("openrouter")
 
 
 @patch("worker.services.llm_client.requests.post")

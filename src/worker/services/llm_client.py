@@ -24,17 +24,20 @@ from worker.config import (
 )
 from worker.provider_config import get_config_loader, get_provider_registry
 from worker.services.call_outcome import (
+    DECLINED,
     DELIVERY_UNCERTAIN,
     OPERATIONAL,
     PROVIDER_BLOCKED,
     CallOutcome,
     classify_response,
+    error_message,
+    is_refusal_error,
     policy_code,
 )
 from worker.services.late_usage import new_call_id
 from worker.services.provider_pins import pin_for, provider_preferences, served_by_pin
 from worker.services.reasoning import current_answer_tokens, current_effort, plan_reasoning
-from worker.services.refusal import classify_structured, record_refusal_outcome
+from worker.services.refusal import REFUSED, Verdict, classify_structured, record_refusal_outcome
 from worker.utils.rate_limit import enforce_rate_limit, record_llm_call
 
 # Anthropic already sent max_tokens; everyone else was sending none at all, so the ceiling was
@@ -129,6 +132,19 @@ class ContentRefusedError(PermanentAPIError):
 
 
 ProviderBlockedError = ContentRefusedError
+
+
+class ModelRefusalError(PermanentAPIError):
+    """The provider reported the model's refusal as an HTTP error (OpenRouter ``error_type: refusal``).
+
+    A decline, not a block and not a credential failure: the refusal ladder may ask another model,
+    and the provider is not parked. Before this, the 403 it arrives as was read as a rejected key.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None, reason: str = ""):
+        super().__init__(message, status_code=status_code, cause="provider_error_refusal")
+        # The error's own message: the stated reason the Reader shows. Never logged.
+        self.reason = reason
 
 
 def is_content_refusal(body: str) -> bool:
@@ -525,6 +541,19 @@ class LLMClient:
 
         try:
             response = self._execute_with_retry(payload)
+        except ModelRefusalError as e:
+            # A decline reported as an error: no retry and no auth park; the ladder decides what next.
+            verdict = Verdict(REFUSED, e.cause)
+            record_refusal_outcome(self.provider, self.model, verdict, stage="llm_client")
+            return CallOutcome(
+                DECLINED,
+                cause=e.cause,
+                provider=self.provider,
+                model=self.model,
+                dispatched=True,
+                status_code=e.status_code,
+                reason_text=e.reason,
+            )
         except ContentRefusedError as e:
             # A verdict on this request. No retry, no schema step-down, no auth park.
             return CallOutcome(
@@ -776,6 +805,14 @@ class LLMClient:
                         f"Blocked by upstream policy ({response.status_code}, {code})",
                         status_code=response.status_code,
                         code=code,
+                    )
+                # The model's own refusal, reported as an error. Same placement and same reason:
+                # about this request, so it must not reach the step-down or park the provider.
+                if is_refusal_error(response.text):
+                    raise ModelRefusalError(
+                        f"Model refused ({response.status_code}, refusal)",
+                        status_code=response.status_code,
+                        reason=error_message(response.text),
                     )
 
             # Settling the output format is not a transient failure, so it does not spend one of the

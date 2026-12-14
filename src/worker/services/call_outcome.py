@@ -61,7 +61,7 @@ UNUSABLE_FINISHES = frozenset({"length", "max_tokens", "model_context_window_exc
 #   PROHIBITED_CONTENT        Google (direct, and nested in OpenRouter's metadata.raw), a marked 403
 #   SAFETY / BLOCKLIST / SPII Google's block reasons
 #   data_inspection_failed    Alibaba (OpenRouter's only qwen host), a 400
-#   content_policy_violation  OpenAI
+#   content_policy_violation  OpenAI; also OpenRouter's error_type on a 403 a content filter raised
 #   content_filter            Azure/OpenAI error code for a filtered prompt
 POLICY_CODES = frozenset(
     {
@@ -75,13 +75,67 @@ POLICY_CODES = frozenset(
     }
 )
 
+# OpenRouter's normalised ``error.metadata.error_type`` for a model that declined (a 403). Not a
+# policy code: a decline goes down the refusal ladder, a policy block stops the region.
+REFUSAL_ERROR_TYPES = frozenset({"refusal"})
+
 _NESTED_CODE = re.compile(r'"(?:code|status|type|reason)"\s*:\s*"([A-Za-z_]+)"')
+
+
+def _error_object(body) -> dict | None:
+    """The error object of an error body (``{"error": {...}}`` or the bare object), or None."""
+    if isinstance(body, dict):
+        data = body
+    else:
+        if not body:
+            return None
+        text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+    if not isinstance(data, dict):
+        return None
+    nested = data.get("error")
+    return nested if isinstance(nested, dict) else data
+
+
+def error_type(body) -> str:
+    """OpenRouter's typed error code for an error body, lower-cased, or "".
+
+    OpenRouter puts it in ``error.metadata.error_type`` (and, on its Anthropic-shaped endpoint,
+    in ``error.error_type`` beside the native ``error.type``). ``body`` may be the raw text or an
+    already parsed object, such as the ``error`` a 200 reply carries in its body.
+    """
+    error = _error_object(body)
+    if error is None:
+        return ""
+    metadata = error.get("metadata")
+    for value in ((metadata or {}).get("error_type") if isinstance(metadata, dict) else None, error.get("error_type")):
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    return ""
+
+
+def error_message(body) -> str:
+    """The error object's ``message``, or "". For a refusal it is the model's stated reason, which
+    goes to the authorized review surfaces only (``CallOutcome.reason_text``); never logged."""
+    error = _error_object(body)
+    message = error.get("message") if error is not None else None
+    return message.strip() if isinstance(message, str) else ""
+
+
+def is_refusal_error(body) -> bool:
+    """True when an error body says the model itself refused (OpenRouter ``error_type: refusal``)."""
+    return error_type(body) in REFUSAL_ERROR_TYPES
 
 
 def policy_code(body: str | bytes | None) -> str:
     """The verified policy code an error body carries, or "".
 
-    Looks at structured fields only: ``error.code`` / ``status`` / ``type``, the same inside
+    Looks at structured fields only: ``error.code`` / ``status`` / ``type``, OpenRouter's
+    ``error_type`` (``error.metadata.error_type``, or ``error.error_type``), its
+    ``metadata.provider_code``, the same inside
     OpenRouter's ``metadata.raw`` (a string that may itself be JSON or an SSE ``data:`` line), and
     OpenRouter's moderation shape (``metadata.reasons`` with ``flagged_input``). Incidental words
     in a message ("inappropriate", "policy") are not evidence and are not read.
@@ -97,12 +151,17 @@ def policy_code(body: str | bytes | None) -> str:
     if isinstance(data, dict):
         nested = data.get("error")
         error: dict = nested if isinstance(nested, dict) else data
-        for key in ("code", "status", "type"):
+        for key in ("code", "status", "type", "error_type"):
             value = error.get(key)
             if isinstance(value, str):
                 candidates.append(value)
         metadata = error.get("metadata")
         if isinstance(metadata, dict):
+            # OpenRouter's normalised type (content_policy_violation when a filter blocked it), and
+            # the upstream provider's own code, which it passes through as provider_code.
+            for key in ("error_type", "provider_code"):
+                if isinstance(metadata.get(key), str):
+                    candidates.append(metadata[key])
             if isinstance(metadata.get("reasons"), list) and "flagged_input" in metadata:
                 return "moderation_flagged"
             raw = metadata.get("raw")
