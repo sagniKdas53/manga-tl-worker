@@ -28,9 +28,11 @@ from worker.services.call_outcome import (
     DELIVERY_UNCERTAIN,
     OPERATIONAL,
     PROVIDER_BLOCKED,
+    REFUSAL_ERROR_TYPES,
     CallOutcome,
     classify_response,
     error_message,
+    error_type,
     is_refusal_error,
     policy_code,
 )
@@ -202,6 +204,12 @@ class LLMResponse:
     # The model's own words when it declined through a structured field (OpenAI's
     # ``message.refusal``). For the authorized review surfaces only; never logged.
     refusal_text: str = ""
+    # A verified policy code from an error carried inside a 200 body (OpenRouter reports an error
+    # that happens during or after generation that way). Classified as a provider block.
+    blocked_code: str = ""
+    # OpenRouter's error_type for an error carried inside a 200 body, lower-cased; "" when none.
+    # An operational one (rate limit, overload, timeout) is classified operational, not unusable.
+    body_error_type: str = ""
 
     @property
     def truncated(self) -> bool:
@@ -956,6 +964,7 @@ class LLMClient:
         generation_id = ""
         upstream_provider = ""
         model_resolved = ""
+        body_error: dict | None = None
 
         if self.is_anthropic:
             # content[0] is not reliably the text block — a thinking block precedes it whenever
@@ -992,8 +1001,13 @@ class LLMClient:
             # `or ""` rather than a .get default: providers send an explicit null content alongside
             # a refusal, and a default only applies to a *missing* key. json.loads(None) downstream
             # raises TypeError instead of reporting a parse failure.
-            content = (choices[0].get("message", {}).get("content") or "") if choices else ""
-            finish_reason = choices[0].get("finish_reason") or "" if choices else ""
+            # A null "message" (seen on an error-finished choice) is read as an empty one, not
+            # dereferenced: .get("message", {}) only defaults a *missing* key.
+            first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+            raw_message = first_choice.get("message")
+            message: dict = raw_message if isinstance(raw_message, dict) else {}
+            content = message.get("content") or ""
+            finish_reason = first_choice.get("finish_reason") or ""
             usage = data.get("usage") or {}
             prompt_tokens = usage.get("prompt_tokens") or 0
             completion_tokens = usage.get("completion_tokens") or 0
@@ -1006,9 +1020,7 @@ class LLMClient:
             # 8073/8192 reasoning tokens (2026-09-21) was invisible here until the truncation.
             completion_details = usage.get("completion_tokens_details") or {}
             reasoning_tokens = completion_details.get("reasoning_tokens")
-            reasoning_present = bool(reasoning_tokens) or bool(
-                choices[0].get("message", {}).get("reasoning") if choices else None
-            )
+            reasoning_present = bool(reasoning_tokens) or bool(message.get("reasoning"))
             # Present only because _inject_routing_and_caching asks for it; absent on providers
             # that do not report a cost, which is what the estimator fallback is for.
             authoritative_cost = usage.get("cost")
@@ -1020,12 +1032,20 @@ class LLMClient:
                 byok_cost = float(upstream)
                 openrouter_fee = float(authoritative_cost or 0.0)
                 authoritative_cost = openrouter_fee + byok_cost
-            message = choices[0].get("message") if choices else None
-            refusal_field = message.get("refusal") if isinstance(message, dict) else None
+            refusal_field = message.get("refusal")
             refusal_text = refusal_field.strip() if isinstance(refusal_field, str) else ""
             generation_id = data.get("id") or ""
             upstream_provider = data.get("provider") or ""
             model_resolved = data.get("model") or ""
+            # An error that happened during or after generation can only ride in the 200's body:
+            # on the choice (with finish_reason "error"), or, with no choices at all, at the top.
+            # An empty object is no error.
+            for candidate in (first_choice.get("error"), data.get("error")):
+                if isinstance(candidate, dict) and candidate:
+                    body_error = candidate
+                    break
+            if body_error is not None and not finish_reason:
+                finish_reason = "error"
 
         logger.info(f"{self.req_prefix}Provider={self.provider} Model={self.model} Time={elapsed:.2f}s")
         reasoning_str = (
@@ -1094,6 +1114,22 @@ class LLMClient:
             )
 
         verdict = classify_structured(data, finish_reason=finish_reason, content=content)
+        body_policy = ""
+        body_type = ""
+        if body_error is not None:
+            # Read like an HTTP error body: a policy code is a provider block, a "refusal" type a
+            # decline. Codes only at warning level; the error's message can echo the request.
+            body_policy = policy_code(json.dumps({"error": body_error}))
+            body_type = error_type(body_error)
+            logger.warning(
+                f"{self.req_prefix}Error inside a 200 reply: error_type={body_type or '-'} "
+                f"code={body_error.get('code', '-')}{' policy=' + body_policy if body_policy else ''}"
+            )
+            logger.debug(f"{self.req_prefix}In-body error: {log_payload(body_error)}")
+            if not body_policy and body_type in REFUSAL_ERROR_TYPES and not verdict.refused:
+                verdict = Verdict(REFUSED, "provider_error_refusal")
+                # The error's message is the stated reason, as on a 403 refusal. Never logged.
+                refusal_text = refusal_text or error_message(body_error)
         if verdict.refused:
             logger.warning(
                 f"{self.req_prefix}Provider reported a refusal "
@@ -1123,4 +1159,6 @@ class LLMClient:
             refusal_reason=verdict.reason if verdict.refused else "",
             refusal_category=verdict.category,
             refusal_text=refusal_text if verdict.refused else "",
+            blocked_code=body_policy,
+            body_error_type=body_type,
         )

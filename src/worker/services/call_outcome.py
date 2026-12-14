@@ -79,6 +79,18 @@ POLICY_CODES = frozenset(
 # policy code: a decline goes down the refusal ladder, a policy block stops the region.
 REFUSAL_ERROR_TYPES = frozenset({"refusal"})
 
+# OpenRouter error_types that say the *provider* failed, not the reply's content. Carried inside a
+# 200 body they are operational -- no content decision -- not an unusable reply that would send
+# the region down the format-retry path. Mapped to the operational cause recorded for them.
+OPERATIONAL_ERROR_CAUSES = {
+    "rate_limit_exceeded": "rate_limited",
+    "provider_unavailable": "upstream_provider_unavailable",
+    "provider_overloaded": "upstream_provider_overloaded",
+    "timeout": "upstream_timeout",
+    "server": "upstream_server",
+    "unmapped": "upstream_unmapped",
+}
+
 _NESTED_CODE = re.compile(r'"(?:code|status|type|reason)"\s*:\s*"([A-Za-z_]+)"')
 
 
@@ -272,6 +284,10 @@ def classify_response(response, *, provider: str, model: str, expected_json: boo
         "completion_tokens": response.completion_tokens,
         "response": response,
     }
+    blocked_code = getattr(response, "blocked_code", "") or ""
+    if blocked_code:
+        # A policy code on an error inside the 200 body: the same verdict as on an HTTP error.
+        return CallOutcome(PROVIDER_BLOCKED, cause=blocked_code, **base)
     # The model's own refusal string wins over the finish: OpenRouter sends message.refusal with
     # finish_reason "content_filter", and that is the model declining, not a filter's block.
     message_refusal = response.refused and response.refusal_reason == "provider_message_refusal"
@@ -289,8 +305,14 @@ def classify_response(response, *, provider: str, model: str, expected_json: boo
     verdict = classify_structured({}, expected_json=expected_json, content=content)
     if finish_key == "error" and verdict.refused:
         return CallOutcome(DECLINED, cause=verdict.reason, **base)
+    body_type = getattr(response, "body_error_type", "") or ""
+    if body_type in OPERATIONAL_ERROR_CAUSES:
+        # The provider failed mid-generation: no content decision, like the same error over HTTP.
+        return CallOutcome(OPERATIONAL, cause=OPERATIONAL_ERROR_CAUSES[body_type], **base)
     if finish_key in UNUSABLE_FINISHES:
         cause = {"length": "truncated", "max_tokens": "truncated"}.get(finish_key, finish_key)
+        if finish_key == "error" and body_type:
+            cause = f"error_{body_type}"
         if finish_key == "model_context_window_exceeded":
             cause = "context_exhausted"
         return CallOutcome(UNUSABLE, cause=cause, **base)
