@@ -7,6 +7,7 @@ model, context mode, and which regions were asked for. Source texts are made-up 
 """
 
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -53,9 +54,11 @@ class Script:
     """A scripted provider. ``plan[(model, mode)]`` is a dict of region -> behaviour, a list of
     them consumed in order (one per request), or a whole-request behaviour string."""
 
-    def __init__(self, plan, *, reasons=True):
+    def __init__(self, plan, *, reasons=True, costs=None):
         self.plan = {key: (list(v) if isinstance(v, list) else v) for key, v in plan.items()}
         self.reasons = reasons
+        # model -> what one of its calls cost, as LLMResponse.cost reports it. Unlisted: unpriced.
+        self.costs = costs or {}
         self.calls: list[tuple[str, str, tuple[str, ...]]] = []
 
     def _behaviour(self, model, mode):
@@ -79,7 +82,8 @@ class Script:
                 LOST: (OPERATIONAL, "delivery_uncertain"),
                 TRUNCATED: (UNUSABLE, "truncated"),
             }[behaviour]
-            outcome["call"] = CallOutcome(kind, cause=cause, model=model, dispatched=True)
+            response = SimpleNamespace(cost=self.costs[model]) if model in self.costs and behaviour != LOST else None
+            outcome["call"] = CallOutcome(kind, cause=cause, model=model, dispatched=True, response=response)
             return None
         items = []
         for rid in ids:
@@ -96,7 +100,8 @@ class Script:
             elif what == ECHO:
                 item["translation"] = SOURCES[rid]
             items.append(item)
-        outcome["call"] = CallOutcome("produced", model=model, dispatched=True)
+        response = SimpleNamespace(cost=self.costs.get(model), content="")
+        outcome["call"] = CallOutcome("produced", model=model, dispatched=True, response=response)
         outcome["answeredBy"] = ("openrouter", model)
         return json.dumps({"translations": items})
 
@@ -150,6 +155,42 @@ def test_alternate_answers_both_in_context(reasons):
     assert metrics["initialDeclines"] == 2
     assert metrics["recoveries"]["alternate_context"] == 2
     assert metrics["dispatches"] == {INITIAL: 1, ALTERNATE_CONTEXT: 1}
+
+
+def test_spend_is_recorded_by_stage_and_recovery_is_summed_apart():
+    script = Script(
+        {("P", "full"): INITIAL_PAGE, ("F", "full"): {"C": STRUCTURED}, ("F", "bare"): [{}]},
+        costs={"P": 0.002, "F": 0.0005},
+    )
+    ladder = _ladder(script)
+    ladder.run()
+    metrics = ladder.metrics()
+    assert metrics["spendByStage"] == {
+        INITIAL: {"calls": 1, "usd": 0.002, "unpriced": 0},
+        ALTERNATE_CONTEXT: {"calls": 1, "usd": 0.0005, "unpriced": 0},
+        ALTERNATE_BARE: {"calls": 1, "usd": 0.0005, "unpriced": 0},
+    }
+    assert metrics["recoverySpendUsd"] == 0.001, "the first pass is not recovery"
+    assert metrics["recoveryUnpricedCalls"] == 0
+
+
+def test_a_call_with_no_known_cost_is_unpriced_not_free():
+    # F's reply is lost in flight: it may have been billed, so it is counted, without a price.
+    script = Script({("P", "full"): INITIAL_PAGE, ("F", "full"): LOST}, costs={"P": 0.002, "F": 0.0005})
+    ladder = _ladder(script)
+    ladder.run()
+    metrics = ladder.metrics()
+    assert metrics["spendByStage"][ALTERNATE_CONTEXT] == {"calls": 1, "usd": 0.0, "unpriced": 1}
+    assert metrics["recoverySpendUsd"] == 0.0 and metrics["recoveryUnpricedCalls"] == 1
+
+
+def test_a_clean_page_has_no_recovery_spend():
+    script = Script({("P", "full"): {}}, costs={"P": 0.002})
+    ladder = _ladder(script)
+    ladder.run()
+    metrics = ladder.metrics()
+    assert metrics["spendByStage"] == {INITIAL: {"calls": 1, "usd": 0.002, "unpriced": 0}}
+    assert metrics["recoverySpendUsd"] == 0.0 and metrics["recoveryUnpricedCalls"] == 0
 
 
 @pytest.mark.parametrize("reasons", [True, False])

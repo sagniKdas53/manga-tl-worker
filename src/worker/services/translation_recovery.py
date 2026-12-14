@@ -196,6 +196,9 @@ class RecoveryLedger:
         self.batch_declines: list[dict] = []
         self.batch_blocks: list[dict] = []
         self.asked: set[tuple[str, str, str, str, str]] = set()
+        # What each stage's dispatched calls cost, so a job's spend on recovery can be told apart
+        # from its first pass: {stage: {"calls", "usd", "unpriced"}}.
+        self.spend: dict[str, dict] = {}
 
     def mark(self, request: Request) -> bool:
         """Claim each (region, model, mode, stage) once. False if any was already asked."""
@@ -210,6 +213,20 @@ class RecoveryLedger:
         with self.lock:
             bucket = self.dispatches if dispatched else self.skipped
             bucket[stage] = bucket.get(stage, 0) + 1
+
+    def charge(self, stage: str, call) -> None:
+        """Add one dispatched call's cost to its stage. A call with no known cost (its reply was
+        lost, the adapter raised, cost reporting is off) is counted as unpriced, never as free."""
+        if not isinstance(call, CallOutcome) or not call.dispatched:
+            return
+        cost = getattr(call.response, "cost", None) if call.response is not None else None
+        with self.lock:
+            entry = self.spend.setdefault(stage, {"calls": 0, "usd": 0.0, "unpriced": 0})
+            entry["calls"] += 1
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                entry["usd"] += float(cost)
+            else:
+                entry["unpriced"] += 1
 
 
 @dataclass
@@ -329,6 +346,7 @@ class Ladder:
         call = outcome.get("call")
         dispatched = call.dispatched if isinstance(call, CallOutcome) else True
         self.ledger.count(request.stage, dispatched)
+        self.ledger.charge(request.stage, call)
         return request, reply, outcome
 
     def _run(self, requests: list[Request]) -> None:
@@ -560,7 +578,8 @@ class Ladder:
     # --- metrics ---------------------------------------------------------------------------
 
     def metrics(self) -> dict:
-        """The refusal-run record: initial declines, dispatches by stage, recovery outcomes.
+        """The refusal-run record: initial declines, dispatches by stage, recovery outcomes, and
+        what each stage cost (stored whole by the backend as the run's ``recovery``).
 
         A region recovered on a bare alternate counts once. Attribution is by the stage that
         produced the accepted, validated answer.
@@ -597,6 +616,11 @@ class Ladder:
                 }
             )
         with self.ledger.lock:
+            spend = {
+                stage: {"calls": entry["calls"], "usd": round(entry["usd"], 8), "unpriced": entry["unpriced"]}
+                for stage, entry in self.ledger.spend.items()
+            }
+            recovery = [entry for stage, entry in spend.items() if stage != INITIAL]
             return {
                 "initialDeclines": initial_declines,
                 "batchDeclines": len(self.ledger.batch_declines),
@@ -605,6 +629,11 @@ class Ladder:
                 "skippedRungs": dict(self.ledger.skipped),
                 "recoveries": recoveries,
                 "notRecoveredCauses": not_recovered_causes,
+                # Spend by stage; every stage after the first pass is recovery. "unpriced" counts
+                # dispatched calls whose cost is not known here (a lost reply may still be billed).
+                "spendByStage": spend,
+                "recoverySpendUsd": round(sum(entry["usd"] for entry in recovery), 8),
+                "recoveryUnpricedCalls": sum(entry["unpriced"] for entry in recovery),
                 "regions": per_region,
             }
 
