@@ -117,6 +117,14 @@ def error_type(body) -> str:
     return ""
 
 
+def error_message(body) -> str:
+    """The error object's ``message``, or "". For a refusal it is the model's stated reason, which
+    goes to the authorized review surfaces only (``CallOutcome.reason_text``); never logged."""
+    error = _error_object(body)
+    message = error.get("message") if error is not None else None
+    return message.strip() if isinstance(message, str) else ""
+
+
 def is_refusal_error(body) -> bool:
     """True when an error body says the model itself refused (OpenRouter ``error_type: refusal``)."""
     return error_type(body) in REFUSAL_ERROR_TYPES
@@ -126,7 +134,8 @@ def policy_code(body: str | bytes | None) -> str:
     """The verified policy code an error body carries, or "".
 
     Looks at structured fields only: ``error.code`` / ``status`` / ``type``, OpenRouter's
-    ``error_type`` (``error.metadata.error_type``, or ``error.error_type``), the same inside
+    ``error_type`` (``error.metadata.error_type``, or ``error.error_type``), its
+    ``metadata.provider_code``, the same inside
     OpenRouter's ``metadata.raw`` (a string that may itself be JSON or an SSE ``data:`` line), and
     OpenRouter's moderation shape (``metadata.reasons`` with ``flagged_input``). Incidental words
     in a message ("inappropriate", "policy") are not evidence and are not read.
@@ -148,9 +157,11 @@ def policy_code(body: str | bytes | None) -> str:
                 candidates.append(value)
         metadata = error.get("metadata")
         if isinstance(metadata, dict):
-            # OpenRouter's normalised type: content_policy_violation when a filter blocked it.
-            if isinstance(metadata.get("error_type"), str):
-                candidates.append(metadata["error_type"])
+            # OpenRouter's normalised type (content_policy_violation when a filter blocked it), and
+            # the upstream provider's own code, which it passes through as provider_code.
+            for key in ("error_type", "provider_code"):
+                if isinstance(metadata.get(key), str):
+                    candidates.append(metadata[key])
             if isinstance(metadata.get("reasons"), list) and "flagged_input" in metadata:
                 return "moderation_flagged"
             raw = metadata.get("raw")
