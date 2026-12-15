@@ -54,6 +54,20 @@ def test_rejected_region_never_reaches_provider():
     assert payload["policy"]["skipped"] == [{"regionId": "gone", "policyAction": "review", "policyReason": "rejected"}]
 
 
+def test_a_sound_effect_qa_ruled_on_is_not_translated_again():
+    """A QA retry re-translated every SFX QA had hidden, and the backend drew it again until the
+    next QA pass hid it again. A settled verdict is not sent to the provider."""
+    regions = [
+        {"id": "sfx", "text": "あい", "qaStatus": "reject_sfx", "regionType": "sfx"},
+        {"id": "valid", "text": "文字", "detectedLanguage": "ja", "confidence": 0.99},
+    ]
+    payload, provider = _run(regions)
+
+    assert [r["regionId"] for r in payload["translations"]] == ["valid"]
+    assert [r["id"] for r in provider.call_args.args[0]] == ["valid"]
+    assert payload["policy"]["skipped"] == [{"regionId": "sfx", "policyAction": "review", "policyReason": "reject_sfx"}]
+
+
 def test_an_unusable_ocr_target_is_listed_as_skipped_not_sent_as_its_own_translation():
     """A region the quality filter drops is absent from the translations (the backend gives it a
     hidden row); it used to come back with its Japanese as the "translation"."""

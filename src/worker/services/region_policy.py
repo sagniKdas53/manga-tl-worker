@@ -14,6 +14,11 @@ PolicyAction = Literal["preserve", "explain", "replace", "review"]
 PolicyKind = Literal["dialogue", "sfx", "caption", "title", "other", "unknown"]
 
 _VALID_ACTIONS = frozenset(("preserve", "explain", "replace", "review"))
+
+# QA statuses that settle a region as not dialogue to typeset: rejected (by QA or a person) and a
+# sound effect QA ruled stays as drawn. Neither is translated or judged by QA again until a person
+# changes it in the Reader.
+SETTLED_NOT_DIALOGUE = frozenset(("rejected", "reject_sfx"))
 _KIND_BY_REGION_TYPE: dict[str, PolicyKind] = {
     "speech": "dialogue",
     "sfx": "sfx",

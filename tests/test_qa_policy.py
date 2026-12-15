@@ -29,6 +29,18 @@ def test_translation_qa_regions_selects_successful_unreviewed_elements():
     ]
 
 
+def test_settled_regions_are_not_judged_again():
+    """A sound effect QA already ruled on, and a rejected region, stay as they are: judging them
+    again on every pass hid and re-hid the same fragments."""
+    regions = [
+        {"id": "ruled-sfx", "regionType": "speech", "translatedText": "Ah", "qaStatus": "reject_sfx"},
+        {"id": "rejected", "regionType": "speech", "translatedText": "No", "qaStatus": "rejected"},
+        {"id": "kept", "regionType": "speech", "translatedText": "Hello", "qaStatus": "passed"},
+    ]
+
+    assert [region["id"] for region in _translation_qa_regions(regions)] == ["kept"]
+
+
 @patch("worker.handlers.qa.QA_CONFIG")
 @patch("worker.handlers.qa.try_cloud_ai")
 @patch("worker.handlers.qa.requests.get")
