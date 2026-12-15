@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -223,6 +224,7 @@ QA_JSON_SCHEMA = {
                             "needsManualIntervention": {"type": "boolean"},
                             "orderBad": {"type": "boolean"},
                             "suggestedReadingOrderIndex": {"type": "number"},
+                            "fitOnly": {"type": "boolean"},
                         },
                         "required": [
                             "ocrBad",
@@ -231,6 +233,7 @@ QA_JSON_SCHEMA = {
                             "needsManualIntervention",
                             "orderBad",
                             "suggestedReadingOrderIndex",
+                            "fitOnly",
                         ],
                         "additionalProperties": False,
                     },
@@ -706,6 +709,20 @@ REJECT_SFX_RULE = (
 )
 
 
+# A fit problem (the English too big for its balloon, clipped, or running over the artwork) is
+# never fixed by translating the page again: the new text lands in the same box. A bare "failed"
+# re-translated the whole page, up to twice, and on one chapter 44 of 75 findings were fit
+# complaints about crops that had cut the English off (2026-12-15). `fitOnly` lets the backend
+# send such a region to a person instead of re-translating.
+FIT_RULE = (
+    "Fit problems -- the English too big for its balloon, clipped, or running outside the bubble "
+    "-- are not fixed by translating again; the new text lands in the same box. Prefer "
+    '"direct_fix" with a shorter correctedText that says the same thing. If no shorter wording '
+    'works, use "failed" with escalation.fitOnly true. Set fitOnly true only when fit is the '
+    "region's only problem, and false otherwise."
+)
+
+
 def _region_type(region):
     """The layout classifier's region type, as QA is told it."""
     return region.get("regionType") or region.get("region_type") or "speech"
@@ -907,7 +924,7 @@ never omitted. When a field does not apply, send its empty value rather than lea
 empty string for text fields, false for flags, 0 for numbers.
   - "directFix" always carries: correctedText, suggestedFontSize
   - "escalation" always carries: ocrBad, correctedSourceText, needsReOcr, needsManualIntervention,
-    orderBad, suggestedReadingOrderIndex
+    orderBad, suggestedReadingOrderIndex, fitOnly
 The ocrBad / needsReOcr / needsManualIntervention / orderBad flags described above live inside
 "escalation". Describing a problem only in "qaFeedback" prose has no effect — the flags are what
 route the fix. In particular, if the OCR text is unreadable, set escalation.needsReOcr to true;
@@ -1122,6 +1139,7 @@ def _process_qa_hybrid(job_data):
         combined_base64,
         crops=bool(job_data.get("qaVisionCrops")),
         skip_uncroppable=bool(job_data.get("qaSkipUncroppable")),
+        layer_elements=image_info.get("layerElements"),
     )
     qa_regions, uncertain_regions = _without_skipped(qa_regions, uncertain_regions, skipped)
     # Vision review: its own chain (the series model, "Vision QA models to try next", the global
@@ -1367,7 +1385,7 @@ never omitted. When a field does not apply, send its empty value rather than lea
 empty string for text fields, false for flags, 0 for numbers.
   - "directFix" always carries: correctedText, suggestedFontSize
   - "escalation" always carries: ocrBad, correctedSourceText, needsReOcr, needsManualIntervention,
-    orderBad, suggestedReadingOrderIndex
+    orderBad, suggestedReadingOrderIndex, fitOnly
 The ocrBad / needsReOcr / needsManualIntervention / orderBad flags described above live inside
 "escalation". Describing a problem only in "qaFeedback" prose has no effect — the flags are what
 route the fix. In particular, if the OCR text is unreadable, set escalation.needsReOcr to true;
@@ -1562,8 +1580,13 @@ def _maybe_tile(
     *,
     crops=False,
     skip_uncroppable=False,
+    layer_elements=None,
 ):
     """Swap the page composite for a tile sheet when the job's `qaVisionCrops` setting is on.
+
+    ``layer_elements`` are the page's elements as the backend's image details list them. Each
+    crop takes in the box its region's English is drawn in (see ``_crop_box``), so the model sees
+    all of what it is asked to judge.
 
     Returns ``(base64, tiled, skipped)``. Both vision paths call this instead of building the sheet
     themselves: the two had the same twenty lines, and the one thing the sheet must get right --
@@ -1585,7 +1608,8 @@ def _maybe_tile(
     if not crops:
         return page_base64, False, []
     regions = _asked_about(qa_regions, uncertain_regions)
-    dropped = _uncroppable(original, regions, label_by_uuid, QA_VLM_TILE_MARGIN)
+    drawn = _drawn_extents(layer_elements)
+    dropped = _uncroppable(original, regions, label_by_uuid, QA_VLM_TILE_MARGIN, drawn)
     if dropped and not skip_uncroppable:
         logger.warning(
             f"[QA] Vision crops are on but {len(dropped)} of {len(regions)} region(s) cannot be "
@@ -1602,7 +1626,7 @@ def _maybe_tile(
         )
     if not keep:
         return None, False, skipped
-    sheet, tiled_labels = _tile_sheet(original, rendered, keep, label_by_uuid, QA_VLM_TILE_MARGIN)
+    sheet, tiled_labels = _tile_sheet(original, rendered, keep, label_by_uuid, QA_VLM_TILE_MARGIN, drawn)
     if sheet is None or len(tiled_labels) != len(keep):
         # _uncroppable and _tile_sheet share _crop_box, so this cannot happen; if it ever does,
         # the page is the safe answer, not a sheet that misses a region it asks about.
@@ -1625,8 +1649,72 @@ def _maybe_tile(
     return base64.b64encode(buf.getvalue()).decode("utf-8"), True, skipped
 
 
-def _crop_box(region, original, label_by_uuid, margin):
+def _number(value):
+    """``value`` as a float, or None when it is missing, a bool or not a finite number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _drawn_extents(layer_elements):
+    """``{region id: (x0, y0, x1, y1)}``: where each region's English is drawn on the page.
+
+    The union of the region's shown, non-empty translation elements (a region-redo overlay sits on
+    the layer under it), as page pixels. A turned element counts by the upright box around it,
+    turned about its centre as the renderer turns it.
+    """
+    extents = {}
+    for element in layer_elements or []:
+        if not isinstance(element, dict):
+            continue
+        region_id = element.get("regionId")
+        if not region_id or str(element.get("layerType") or "").lower() != "translation":
+            continue
+        if element.get("layerVisible") is False or element.get("visible") is False:
+            continue
+        if not str(element.get("text") or "").strip():
+            continue
+        x, y = _number(element.get("x")), _number(element.get("y"))
+        w, h = _number(element.get("maxWidth")), _number(element.get("maxHeight"))
+        if x is None or y is None or w is None or h is None or w <= 0 or h <= 0:
+            continue
+        box = (x, y, x + w, y + h)
+        degrees = _number(element.get("rotation")) or 0.0
+        if degrees % 360:
+            radians = math.radians(degrees)
+            cos, sin = abs(math.cos(radians)), abs(math.sin(radians))
+            half_w, half_h = (w * cos + h * sin) / 2, (w * sin + h * cos) / 2
+            cx, cy = x + w / 2, y + h / 2
+            box = (cx - half_w, cy - half_h, cx + half_w, cy + half_h)
+        known = extents.get(str(region_id))
+        if known:
+            box = (min(known[0], box[0]), min(known[1], box[1]), max(known[2], box[2]), max(known[3], box[3]))
+        extents[str(region_id)] = box
+    return extents
+
+
+def _bubble_extent(region, x, y, w, h):
+    """The region's detected balloon as ``(x0, y0, x1, y1)`` when it holds the text box, else None."""
+    bx, by = _number(region.get("bubbleX")), _number(region.get("bubbleY"))
+    bw, bh = _number(region.get("bubbleW")), _number(region.get("bubbleH"))
+    if bx is None or by is None or bw is None or bh is None or bw <= 0 or bh <= 0:
+        return None
+    # A balloon that does not even touch the text is another region's: leave it out.
+    if bx > x + w or by > y + h or bx + bw < x or by + bh < y:
+        return None
+    return (bx, by, bx + bw, by + bh)
+
+
+def _crop_box(region, original, label_by_uuid, margin, drawn=None):
     """``(box, label)`` for a region the sheet can show, or ``(None, reason)`` for one it cannot.
+
+    The box takes in the source text, the balloon it sits in and the box its English is drawn in
+    (``drawn``, from ``_drawn_extents``), plus ``margin``. Cropped to the source text alone, it cut
+    the sides off English laid out across a wider balloon than the Japanese column: the model then
+    reported text running out of the bubble on all 43 regions it flagged for fit on one chapter,
+    and none of them did (2026-12-15). A short fragment cropped alone also looked like a sound
+    effect; with its balloon in frame, it reads as part of the line.
 
     The four ways a region cannot be cropped, in plain words for the review note: its box is
     missing or not a number; its box has no area; its box lies entirely outside the page
@@ -1641,11 +1729,15 @@ def _crop_box(region, original, label_by_uuid, margin):
         return None, "its box is missing or not a number"
     if w <= 0 or h <= 0:
         return None, "its box has no area"
+    x0, y0, x1, y1 = float(x), float(y), float(x + w), float(y + h)
+    for extra in (_bubble_extent(region, x, y, w, h), (drawn or {}).get(str(region.get("id")))):
+        if extra:
+            x0, y0, x1, y1 = min(x0, extra[0]), min(y0, extra[1]), max(x1, extra[2]), max(y1, extra[3])
     box = (
-        max(0, x - margin),
-        max(0, y - margin),
-        min(original.width, x + w + margin),
-        min(original.height, y + h + margin),
+        max(0, math.floor(x0) - margin),
+        max(0, math.floor(y0) - margin),
+        min(original.width, math.ceil(x1) + margin),
+        min(original.height, math.ceil(y1) + margin),
     )
     if box[2] <= box[0] or box[3] <= box[1]:
         return None, "its box lies outside the page"
@@ -1655,17 +1747,17 @@ def _crop_box(region, original, label_by_uuid, margin):
     return (box, str(label)), None
 
 
-def _uncroppable(original, regions, label_by_uuid, margin):
+def _uncroppable(original, regions, label_by_uuid, margin, drawn=None):
     """``[(region_id, reason)]`` for every region the crop sheet cannot show."""
     dropped = []
     for region in regions:
-        cropped, reason = _crop_box(region, original, label_by_uuid, margin)
+        cropped, reason = _crop_box(region, original, label_by_uuid, margin, drawn)
         if cropped is None:
             dropped.append((str(region.get("id")), reason))
     return dropped
 
 
-def _tile_sheet(original, rendered, regions, label_by_uuid, margin):
+def _tile_sheet(original, rendered, regions, label_by_uuid, margin, drawn=None):
     """One image of per-region crop pairs, instead of two whole pages side by side.
 
     Each row is a region: its box from the original page beside the same box from the render, with
@@ -1696,7 +1788,7 @@ def _tile_sheet(original, rendered, regions, label_by_uuid, margin):
 
     cells = []
     for region in regions:
-        cropped, _reason = _crop_box(region, original, label_by_uuid, margin)
+        cropped, _reason = _crop_box(region, original, label_by_uuid, margin, drawn)
         if cropped is None:
             continue
         box, label = cropped
@@ -1811,7 +1903,9 @@ Uncertain regions:
         "Given a sheet of regions, one per row: each row is labelled with its region id and shows "
         "that region's artwork from the original Japanese page on the left and the same region "
         "from the English typeset page on the right, separated by a thin grey line. Each crop "
-        "carries a margin of surrounding artwork so you can see collisions with nearby linework. "
+        "takes in the region's balloon and the whole box its English is drawn in, plus a margin of "
+        "surrounding artwork so you can see collisions with nearby linework. Text that meets the "
+        "edge of a crop is the crop's edge, not the page's. "
         "You are seeing region crops, not the whole page, so judge each region on its own and do "
         "not comment on page-level composition or on anything outside these crops. The sheet may "
         "show rows you are not asked about; answer only for the regions listed below."
@@ -1840,6 +1934,7 @@ Status categories ("qaStatus"):
 - "direct_fix": If you have a better translation, output it directly. You must supply "directFix" object with correctedText or suggestedFontSize. You MUST also provide detailed reasoning in "qaFeedback".
 {REJECT_SFX_RULE}
 - "failed": Major translation error or layout issue requiring a translation/typesetting re-run. Specify "qaFeedback" with detailed correction notes. Your output must be strictly better. Do not send back the exact same text if flagging an error.
+{FIT_RULE}
 
 IMPORTANT: "qaFeedback" is only read for "failed" and "direct_fix" regions: there it must explain the problem in detail. For "passed" regions keep it empty or a few words.
 
@@ -1848,7 +1943,7 @@ never omitted. When a field does not apply, send its empty value rather than lea
 empty string for text fields, false for flags, 0 for numbers.
   - "directFix" always carries: correctedText, suggestedFontSize
   - "escalation" always carries: ocrBad, correctedSourceText, needsReOcr, needsManualIntervention,
-    orderBad, suggestedReadingOrderIndex
+    orderBad, suggestedReadingOrderIndex, fitOnly
 The ocrBad / needsReOcr / needsManualIntervention / orderBad flags described above live inside
 "escalation". Describing a problem only in "qaFeedback" prose has no effect — the flags are what
 route the fix. In particular, if the OCR text is unreadable, set escalation.needsReOcr to true;
@@ -1861,7 +1956,8 @@ Return ONLY a JSON object of exactly this shape, using exactly these key names:
 {{"results": [{{"regionId": "<region number>", "qaStatus": "passed", "qaScore": 0.9, "qaFeedback": "...",
   "directFix": {{"correctedText": "", "suggestedFontSize": 0}},
   "escalation": {{"ocrBad": false, "correctedSourceText": "", "needsReOcr": false,
-    "needsManualIntervention": false, "orderBad": false, "suggestedReadingOrderIndex": 0}}}}],
+    "needsManualIntervention": false, "orderBad": false, "suggestedReadingOrderIndex": 0,
+    "fitOnly": false}}}}],
  "uncertainChecks": [{{"regionId": "<region number>", "kind": "not_text", "reason": "..."}}]}}
 One "results" entry per region in Region Metadata and one "uncertainChecks" entry per uncertain
 region (an empty list when there are none). No other text."""
@@ -2019,6 +2115,7 @@ def _process_qa_vlm(job_data):
         combined_base64,
         crops=bool(job_data.get("qaVisionCrops")),
         skip_uncroppable=bool(job_data.get("qaSkipUncroppable")),
+        layer_elements=image_info.get("layerElements"),
     )
     qa_regions, uncertain_regions = _without_skipped(qa_regions, uncertain_regions, skipped)
 
