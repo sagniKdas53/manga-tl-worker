@@ -122,8 +122,8 @@ def test_rows_are_labelled_with_the_number_the_verdicts_come_back_under(monkeypa
     captured = {}
     real = qa._tile_sheet
 
-    def spy(orig, rend, regions, label_map, margin):
-        sheet, labels = real(orig, rend, regions, label_map, margin)
+    def spy(orig, rend, regions, label_map, margin, drawn=None):
+        sheet, labels = real(orig, rend, regions, label_map, margin, drawn)
         captured["labels"] = labels
         return sheet, labels
 
@@ -203,9 +203,9 @@ def test_maybe_tile_merges_both_lists(monkeypatch):
     seen = {}
     real = qa._tile_sheet
 
-    def spy(orig, rend, regions, label_map, margin):
+    def spy(orig, rend, regions, label_map, margin, drawn=None):
         seen["ids"] = [r.get("id") for r in regions]
-        return real(orig, rend, regions, label_map, margin)
+        return real(orig, rend, regions, label_map, margin, drawn)
 
     monkeypatch.setattr(qa, "_tile_sheet", spy)
     encoded, tiled, _skipped = qa._maybe_tile(
@@ -227,9 +227,9 @@ def test_a_region_in_both_lists_is_tiled_once(monkeypatch):
     seen = {}
     real = qa._tile_sheet
 
-    def spy(orig, rend, rs, label_map, margin):
+    def spy(orig, rend, rs, label_map, margin, drawn=None):
         seen["ids"] = [r.get("id") for r in rs]
-        return real(orig, rend, rs, label_map, margin)
+        return real(orig, rend, rs, label_map, margin, drawn)
 
     monkeypatch.setattr(qa, "_tile_sheet", spy)
     qa._maybe_tile(original, original, regions, [regions[0]], _labels(), "page-bytes", crops=True)
@@ -434,3 +434,123 @@ def test_a_shared_note_on_most_of_the_page_is_dropped():
     results, regions = _verdicts(failed=8, passed=2)
     kept = qa._drop_agreeing_feedback(results, regions)
     assert [r["regionId"] for r in kept] == ["r8", "r9"], "the blanket note goes, the passes stay"
+
+
+def test_the_crop_takes_in_the_drawn_english_and_the_balloon():
+    """A narrow source column is laid out in English across the whole balloon. Cropped to the
+    column, the sides of the English were cut off and QA reported text running out of the bubble
+    on every region it flagged for fit (2026-12-15)."""
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    column = {"id": "a", "bboxX": 100, "bboxY": 50, "bboxW": 30, "bboxH": 120}
+    alone, _ = qa._crop_box(column, original, {"a": "1"}, 8)
+    assert alone is not None and alone[0] == (92, 42, 138, 178)
+
+    drawn = qa._drawn_extents(
+        [
+            {
+                "regionId": "a",
+                "layerType": "translation",
+                "visible": True,
+                "layerVisible": True,
+                "text": "Hello",
+                "x": 70.5,
+                "y": 60,
+                "maxWidth": 90,
+                "maxHeight": 100,
+            },
+            # Hidden, empty and OCR-layer elements say nothing about what is drawn.
+            {
+                "regionId": "a",
+                "layerType": "translation",
+                "visible": False,
+                "text": "Old",
+                "x": 0,
+                "y": 0,
+                "maxWidth": 400,
+                "maxHeight": 400,
+            },
+            {
+                "regionId": "a",
+                "layerType": "translation",
+                "visible": True,
+                "text": " ",
+                "x": 0,
+                "y": 0,
+                "maxWidth": 400,
+                "maxHeight": 400,
+            },
+            {
+                "regionId": "a",
+                "layerType": "ocr",
+                "visible": True,
+                "text": "あ",
+                "x": 0,
+                "y": 0,
+                "maxWidth": 400,
+                "maxHeight": 400,
+            },
+        ]
+    )
+    assert drawn == {"a": (70.5, 60.0, 160.5, 160.0)}
+    with_english, _ = qa._crop_box(column, original, {"a": "1"}, 8, drawn)
+    assert with_english is not None and with_english[0] == (62, 42, 169, 178)
+
+    in_balloon = {**column, "bubbleX": 60, "bubbleY": 30, "bubbleW": 120, "bubbleH": 170}
+    whole, _ = qa._crop_box(in_balloon, original, {"a": "1"}, 8, drawn)
+    assert whole is not None and whole[0] == (52, 22, 188, 208)
+
+    # A balloon that does not touch the text belongs to another region.
+    elsewhere = {**column, "bubbleX": 300, "bubbleY": 300, "bubbleW": 50, "bubbleH": 50}
+    assert qa._crop_box(elsewhere, original, {"a": "1"}, 8)[0] == alone
+
+
+def test_a_turned_element_counts_by_the_upright_box_around_it():
+    import worker.handlers.qa as qa
+
+    drawn = qa._drawn_extents(
+        [
+            {
+                "regionId": "a",
+                "layerType": "Translation",
+                "text": "Hi",
+                "x": 0,
+                "y": 0,
+                "maxWidth": 100,
+                "maxHeight": 20,
+                "rotation": 90,
+            }
+        ]
+    )
+    x0, y0, x1, y1 = drawn["a"]
+    assert (round(x0), round(y0), round(x1), round(y1)) == (40, -40, 60, 60)
+
+
+def test_the_sheet_uses_the_drawn_boxes(monkeypatch):
+    import worker.handlers.qa as qa
+
+    original = Image.new("RGB", PAGE, (255, 255, 255))
+    column = {"id": "a", "bboxX": 100, "bboxY": 50, "bboxW": 30, "bboxH": 120}
+    element = {
+        "regionId": "a",
+        "layerType": "translation",
+        "text": "Hello",
+        "x": 70,
+        "y": 60,
+        "maxWidth": 90,
+        "maxHeight": 100,
+    }
+    seen = []
+    real = qa._tile_sheet
+
+    def spy(*args, **kwargs):
+        seen.append(args[5] if len(args) > 5 else kwargs.get("drawn"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(qa, "_tile_sheet", spy)
+    _, tiled, _ = qa._maybe_tile(
+        original, original, [column], [], {"a": "1"}, "page-bytes", crops=True, layer_elements=[element]
+    )
+    assert tiled is True
+    assert seen == [{"a": (70.0, 60.0, 160.0, 160.0)}]
