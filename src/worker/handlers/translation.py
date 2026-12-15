@@ -14,7 +14,7 @@ from worker.services.job_outcome import mark_settled_by_callback
 from worker.services.layout import chunk_regions_by_conversation
 from worker.services.llm_client import ProviderParked, provider_park_remaining, response_format_for
 from worker.services.refusal import refusal_counts
-from worker.services.region_policy import select_region_action
+from worker.services.region_policy import SETTLED_NOT_DIALOGUE, select_region_action
 from worker.services.translation import (
     build_context_string,
     resolve_fallback_target,
@@ -135,9 +135,16 @@ def process_translation(job_data):
         failure_reasons[region_id] = reason or ("rejected" if answer else "unavailable")
 
     for r in ocr_regions:
-        if r.get("qaStatus") == "rejected":
-            # Rejected by QA or the user: not text worth translating. Nothing to send.
-            cleanup_skipped.append({"regionId": r["id"], "policyAction": "review", "policyReason": "rejected"})
+        if r.get("qaStatus") in SETTLED_NOT_DIALOGUE:
+            # Rejected by QA or the user, or a sound effect QA already ruled stays as drawn: not text
+            # worth translating, so nothing to send. A sound effect used to be translated again on
+            # every QA retry, and the backend drew the new English over the artwork until the next
+            # QA pass hid it again -- one region was hidden six times in one chapter (2026-12-15).
+            # "Keep the translation" in the Reader clears the verdict, and the region is translated
+            # again from then on.
+            cleanup_skipped.append(
+                {"regionId": r["id"], "policyAction": "review", "policyReason": r.get("qaStatus")}
+            )
             continue
         # A cleanup_review region (cleanup found no glyphs) is translated like any other. The
         # backend keeps its element hidden until vision QA says what is really there: dialogue

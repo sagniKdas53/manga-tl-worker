@@ -40,7 +40,7 @@ from worker.services.refusal import (
     record_refusal_outcome,
     refusal_counts,
 )
-from worker.services.region_policy import select_region_action
+from worker.services.region_policy import SETTLED_NOT_DIALOGUE, select_region_action
 from worker.services.translation import (
     try_cloud_ai,
     try_cloud_ai_vision,
@@ -722,14 +722,16 @@ def _translation_qa_regions(ocr_regions):
 
     Uncertain regions (``cleanup_review``: cleanup found no glyphs) are translated but kept
     hidden, so they are not translation targets; vision QA judges them separately through
-    ``uncertainChecks``. Rejected regions are hidden for good and are not judged again.
+    ``uncertainChecks``. Rejected regions and sound effects QA already ruled on (``reject_sfx``)
+    are hidden for good and are not judged again: re-judging them on every pass hid and re-hid the
+    same fragments, and could undo a region the person had kept (2026-12-15).
     """
     return [
         region
         for region in ocr_regions
         if region.get("translatedText")
         and not region.get("translationFailed")
-        and region.get("qaStatus") not in {"cleanup_review", "rejected"}
+        and region.get("qaStatus") not in {"cleanup_review", *SETTLED_NOT_DIALOGUE}
         and select_region_action(
             region.get("regionType") or region.get("region_type"),
             region.get("user_override"),
@@ -1233,7 +1235,7 @@ def _auto_pass_all(job_data):
 
     # Settled (rejected) and unjudged-uncertain regions keep their state: a bypass is not a verdict
     # that the ornament OCR misread is now fine, or that a hidden uncertain region was checked.
-    ocr_regions = [r for r in ocr_regions if r.get("qaStatus") not in {"rejected", "cleanup_review"}]
+    ocr_regions = [r for r in ocr_regions if r.get("qaStatus") not in {"cleanup_review", *SETTLED_NOT_DIALOGUE}]
     results = []
     for r in ocr_regions:
         results.append(
