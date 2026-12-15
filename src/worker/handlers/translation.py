@@ -142,9 +142,7 @@ def process_translation(job_data):
             # QA pass hid it again -- one region was hidden six times in one chapter (2026-12-15).
             # "Keep the translation" in the Reader clears the verdict, and the region is translated
             # again from then on.
-            cleanup_skipped.append(
-                {"regionId": r["id"], "policyAction": "review", "policyReason": r.get("qaStatus")}
-            )
+            cleanup_skipped.append({"regionId": r["id"], "policyAction": "review", "policyReason": r.get("qaStatus")})
             continue
         # A cleanup_review region (cleanup found no glyphs) is translated like any other. The
         # backend keeps its element hidden until vision QA says what is really there: dialogue
