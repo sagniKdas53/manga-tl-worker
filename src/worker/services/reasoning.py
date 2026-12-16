@@ -15,9 +15,17 @@ The capability comes from OpenRouter's model catalog (``reasoning.supported_effo
   supported effort at or below it when it does not, and "off" is never sent to a model whose
   reasoning is mandatory.
 
-``max_tokens`` leaves room for the visible answer: ``max(floor, ceil(answer / (1 - fraction)))``,
-capped by the operator budget. The fractions are OpenRouter's documented effort ratios and are
-estimates, not guarantees; a longer timeout cannot fix a reply that spent its budget on reasoning.
+``max_tokens`` leaves room for the visible answer: the largest of the floor,
+``ceil(answer / (1 - fraction))`` and ``answer + reserve``, capped by the operator budget. The
+fractions are OpenRouter's documented effort ratios: they hold for a model whose thinking budget
+OpenRouter derives from ``max_tokens``. They do not hold for one that sizes its own thinking, such
+as Gemini 3, where an effort becomes a thinking *level* and Google decides how many tokens it uses;
+``max_tokens`` then only cuts the reply off. ``RESERVE`` is the thinking such a model is given room
+for at each effort. On 2026-12-15 gemini-3.8-flash at "high" spent about 7,900 of an 8,192-token
+budget on thinking on 7 QA pages of 10, and every one of those answers was cut off.
+A longer timeout cannot fix a reply that spent its budget on reasoning, and a bigger budget is no
+use without the time to spend it: vision QA scales its deadline with the effort too
+(:func:`deadline_factor`).
 """
 
 from __future__ import annotations
@@ -36,9 +44,20 @@ logger = logging.getLogger(__name__)
 EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
 FRACTIONS = {"max": 0.95, "xhigh": 0.95, "high": 0.8, "medium": 0.5, "low": 0.2, "minimal": 0.1, "none": 0.0}
 
-# Visible-answer estimates: a QA verdict reply, and one translated region.
+# Visible-answer estimates: the smallest QA verdict reply, one region's QA verdict (status,
+# feedback, directFix and the seven escalation fields), and one translated region.
 QA_ANSWER_TOKENS = 500
+QA_TOKENS_PER_REGION = 200
 TRANSLATION_TOKENS_PER_REGION = 200
+
+# Thinking a model that sizes its own reasoning (thinking levels) is given room for, per effort.
+# "high" matches the largest thinking budget Gemini Flash models take (24,576). OpenRouter sends
+# "xhigh" to Gemini 3 as "high"; "max" and "xhigh" still get more from their own ratio (0.95).
+RESERVE = {"max": 24576, "xhigh": 24576, "high": 24576, "medium": 8192, "low": 4096, "minimal": 1024, "none": 0}
+
+# How much longer than its usual deadline a vision QA call may take at each effort. Thinking at
+# "high" for ~24k tokens takes minutes, not the 55 s an answer without an effort takes.
+DEADLINE_FACTORS = {"max": 5.0, "xhigh": 5.0, "high": 4.0, "medium": 2.0}
 
 # The operator's ceiling on one call's total output, reasoning included.
 MAX_OUTPUT_TOKENS_CAP = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS_CAP", "32000"))
@@ -77,6 +96,16 @@ def answer_budget(tokens: int) -> Iterator[None]:
 
 def current_answer_tokens(default: int = QA_ANSWER_TOKENS) -> int:
     return _answer_tokens.get() or default
+
+
+def qa_answer_tokens(regions: int) -> int:
+    """The visible answer one QA call needs for ``regions`` verdicts (and uncertain checks)."""
+    return max(QA_ANSWER_TOKENS, QA_TOKENS_PER_REGION * max(0, int(regions)))
+
+
+def deadline_factor(effort: object = None) -> float:
+    """How many times its usual deadline a call made at ``effort`` (default: the bound one) gets."""
+    return DEADLINE_FACTORS.get(normalize_effort(current_effort() if effort is None else effort), 1.0)
 
 
 def offered_efforts(capability: dict | None) -> list[str]:
@@ -128,6 +157,8 @@ def plan_reasoning(
 
     fraction = FRACTIONS[chosen]
     needed = math.ceil(answer_tokens / (1 - fraction)) if fraction < 1 else cap
+    # A model that sizes its own thinking needs the reserve on top of the answer, whatever the ratio.
+    needed = max(needed, answer_tokens + RESERVE[chosen])
     max_tokens = max(floor, needed)
     if max_tokens > cap:
         logger.warning(

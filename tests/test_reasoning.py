@@ -13,8 +13,10 @@ from worker.services.reasoning import (
     answer_budget,
     bind_effort,
     current_effort,
+    deadline_factor,
     offered_efforts,
     plan_reasoning,
+    qa_answer_tokens,
     reset_effort,
 )
 
@@ -49,10 +51,63 @@ def test_a_model_that_does_not_reason_gets_no_reasoning_field():
 def test_a_supported_effort_is_sent_with_room_for_the_answer():
     plan = _plan(THREE, "high", answer=1600)
     assert plan.reasoning == {"effort": "high"}
-    # 1600 visible tokens at 80% reasoning needs 8000; the floor is higher.
-    assert plan.max_tokens == FLOOR
+    # 1600 visible tokens at 80% reasoning needs 8000, but a model that sizes its own thinking at
+    # "high" (Gemini 3) may spend ~24k on it: the reserve comes on top of the answer.
+    assert plan.max_tokens == 1600 + 24576
     plan = _plan({"mandatory": False}, "max", answer=1600)
     assert (plan.reasoning, plan.max_tokens) == ({"effort": "max"}, 32000)
+
+
+def test_high_effort_leaves_room_beyond_the_old_floor():
+    """2026-12-15: gemini-3.8-flash at "high" thought for ~7,900 of 8,192 tokens and every QA answer
+    was cut off. The old plan gave a 500-token QA answer exactly the floor, whatever the effort."""
+    assert _plan(THREE, "high", answer=500).max_tokens == 500 + 24576
+    assert _plan(THREE, "high", answer=500).max_tokens > FLOOR + 16000
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected"),
+    [("low", FLOOR), ("medium", 500 + 8192), ("none", FLOOR)],
+)
+def test_lower_efforts_keep_close_to_the_floor(effort, expected):
+    assert _plan(THREE, effort, answer=500).max_tokens == expected
+
+
+def test_a_reply_too_long_for_the_reserve_is_capped():
+    plan = _plan(THREE, "high", answer=10000)
+    assert plan.max_tokens == 32000
+    assert "budget_capped" in plan.note
+
+
+def test_qa_answers_grow_with_the_regions_judged():
+    assert qa_answer_tokens(0) == 500
+    assert qa_answer_tokens(1) == 500
+    assert qa_answer_tokens(17) == 17 * 200
+    assert _plan(THREE, "high", answer=qa_answer_tokens(17)).max_tokens == 3400 + 24576
+    # At 80% the ratio alone would have needed 17,000; the reserve still wins.
+    assert _plan(THREE, "high", answer=qa_answer_tokens(17)).max_tokens > 17000
+
+
+@pytest.mark.parametrize(
+    ("effort", "factor"),
+    [
+        ("", 1.0),
+        ("none", 1.0),
+        ("minimal", 1.0),
+        ("low", 1.0),
+        ("medium", 2.0),
+        ("high", 4.0),
+        ("xhigh", 5.0),
+        ("max", 5.0),
+    ],
+)
+def test_the_deadline_stretches_with_the_effort(effort, factor):
+    assert deadline_factor(effort) == factor
+    token = bind_effort(effort)
+    try:
+        assert deadline_factor() == factor, "with no argument, the job's bound effort"
+    finally:
+        reset_effort(token)
 
 
 def test_the_budget_is_capped_and_says_so():
@@ -173,6 +228,12 @@ def test_the_payload_is_unchanged_without_an_effort():
     payload = _payload(THREE, "")
     assert payload["reasoning"] == {"max_tokens": REASONING_MAX_TOKENS}
     assert payload["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
+
+
+def test_the_qa_answer_budget_reaches_the_payload():
+    payload = _payload(THREE, "high", answer=qa_answer_tokens(12))
+    assert payload["reasoning"] == {"effort": "high"}
+    assert payload["max_tokens"] == 2400 + 24576
 
 
 def test_the_payload_carries_the_chosen_effort_and_never_both_fields():
