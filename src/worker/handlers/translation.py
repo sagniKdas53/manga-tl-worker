@@ -15,6 +15,7 @@ from worker.services.layout import chunk_regions_by_conversation
 from worker.services.llm_client import ProviderParked, provider_park_remaining, response_format_for
 from worker.services.refusal import refusal_counts
 from worker.services.region_policy import SETTLED_NOT_DIALOGUE, select_region_action
+from worker.services.retired_models import live_chain, without_retired
 from worker.services.translation import (
     build_context_string,
     resolve_fallback_target,
@@ -228,6 +229,12 @@ def process_translation(job_data):
             if use_fallback_models
             else None,
         )
+        # Model sync: a model the provider has retired is not asked while another is configured.
+        # A retired primary hands its place to the first live fallback; retired alternates go.
+        refusal_list = without_retired(provider, refusal_list)
+        if use_fallback_models:
+            chain = live_chain(provider, [primary_model, *ordinary_list], stage="Translation", req_prefix=req_prefix)
+            primary_model, ordinary_list = chain[0], chain[1:]
 
         def credential_failover():
             """The authorized cross-provider failover, asked only once the pinned key is parked."""

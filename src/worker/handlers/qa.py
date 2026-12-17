@@ -42,6 +42,7 @@ from worker.services.refusal import (
     refusal_counts,
 )
 from worker.services.region_policy import SETTLED_NOT_DIALOGUE, select_region_action
+from worker.services.retired_models import live_chain
 from worker.services.translation import (
     try_cloud_ai,
     try_cloud_ai_vision,
@@ -388,10 +389,17 @@ def _qa_llm_model_chain(job_data, provider):
     """
     primary = job_data.get("qaLlmModel") or QA_CONFIG.llm_model or ""
     chain = [primary]
-    if job_data.get("useFallbackModels", True) and QA_CONFIG.provider == provider:
-        chain += [m for m in (QA_CONFIG.llm_model, *getattr(QA_CONFIG, "llm_model_list", [])) if m]
+    if job_data.get("useFallbackModels", True):
+        if "qaLlmFallbackModels" in job_data:
+            # Model sync: the job's snapshot of the text-QA fallback list, already resolved for
+            # this provider (chapter, series, Settings, then the env seed), is the whole list.
+            raw = job_data.get("qaLlmFallbackModels")
+            chain += [str(m).strip() for m in (raw if isinstance(raw, list) else []) if str(m or "").strip()]
+        elif QA_CONFIG.provider == provider:
+            chain += [m for m in (QA_CONFIG.llm_model, *getattr(QA_CONFIG, "llm_model_list", [])) if m]
     seen = set()
-    return [m for m in chain if not (m in seen or seen.add(m))]
+    chain = [m for m in chain if not (m in seen or seen.add(m))]
+    return live_chain(provider, chain, stage="Text QA")
 
 
 def _qa_vlm_model_chain(job_data, provider):
@@ -415,7 +423,8 @@ def _qa_vlm_model_chain(job_data, provider):
         elif same_provider:
             chain += [m for m in (QA_CONFIG.vlm_model, *QA_VLM_FALLBACK_MODELS) if m]
     seen = set()
-    return [m for m in chain if not (m in seen or seen.add(m))]
+    chain = [m for m in chain if not (m in seen or seen.add(m))]
+    return live_chain(provider, chain, stage="Vision QA")
 
 
 def _local_model_permitted(provider, env_key):
