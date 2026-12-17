@@ -602,3 +602,60 @@ def test_process_ocr_unmatched_fragments_are_emitted_once_per_panel_partition(
     payload = mock_post.call_args[1]["json"]
     assert sorted(r["text"] for r in payload["regions"]) == ["one", "three", "two"]
     assert sorted(r["bubbleId"] for r in payload["regions"]) == ["direct_text_0", "direct_text_1", "direct_text_2"]
+
+
+@patch("worker.handlers.ocr.download_image")
+@patch("worker.handlers.ocr.detect_bubbles_yolo")
+@patch("worker.handlers.ocr.try_cloud_ai_vision_batch")
+@patch("worker.handlers.ocr.model_manager")
+@patch("worker.handlers.ocr.requests.get")
+@patch("worker.handlers.ocr.requests.post")
+@patch("worker.handlers.ocr.OCR_CONFIG")
+@patch("worker.config.OCR_CONFIG")
+@patch.dict(os.environ, {"DISABLE_LOCAL_OCR": "true"})
+def test_batched_ocr_walks_the_jobs_fallback_list(
+    mock_global_config,
+    mock_ocr_config,
+    mock_post,
+    mock_get,
+    mock_model_manager,
+    mock_try_cloud_vlm,
+    mock_detect_yolo,
+    mock_download,
+):
+    """Model sync (worker #158): a chunk tries the job's OCR fallback list in order, not only the
+    global model, and stops at the first model that reads it."""
+    for cfg in (mock_ocr_config, mock_global_config):
+        cfg.provider = "openrouter"
+        cfg.resolve_key.return_value = "fake-openrouter-key"
+        cfg.vlm_model = "global/model"
+    mock_model_manager.get_paddle_ocr_detector.return_value = MagicMock()
+    mock_download.return_value = get_dummy_image_bytes()
+    mock_detect_yolo.return_value = [
+        {
+            "bbox": [10, 10, 100, 60],
+            "confidence": 0.95,
+            "mask_polygon": [[10, 10], [110, 10], [110, 60], [10, 60]],
+            "safe_rect": [15, 15, 90, 50],
+        }
+    ]
+    asked = []
+
+    def fake_batch(provider, api_key, model, chunk, *args, **kwargs):
+        asked.append(model)
+        if model != "list/two":
+            return None
+        return json.dumps({"results": [{"id": crop["id"], "text": "あいう"} for crop in chunk]})
+
+    mock_try_cloud_vlm.side_effect = fake_batch
+    mock_get.return_value = MagicMock(
+        status_code=200, json=MagicMock(return_value={"id": "image-uuid-1", "panels": []})
+    )
+    mock_post.return_value = MagicMock(status_code=200)
+
+    process_ocr(
+        {"imageId": "image-uuid-1", "ocrModel": "primary/model", "ocrFallbackModels": ["list/one", "list/two", "x/y"]}
+    )
+
+    assert asked == ["primary/model", "list/one", "list/two"]
+    assert "list/two" in str(mock_post.call_args[1]["json"]["modelIdentifier"])

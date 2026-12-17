@@ -1513,71 +1513,50 @@ def process_ocr(job_data):
                                 and api_key
                             ):
                                 from worker.config import OCR_CONFIG
+                                from worker.services.ocr import redo_ocr_ladder
 
-                                user_model = vlm_model or OCR_CONFIG.vlm_model
-                                try:
-                                    chunk_res = try_cloud_ai_vision_batch(
-                                        provider,
-                                        api_key,
-                                        user_model,
-                                        chunk,
-                                        schema,
-                                        system_prompt=sys_prompt,
-                                        routing_strategy=routing_strategy,
-                                    )
-                                    if chunk_res:
-                                        parsed = json.loads(
-                                            chunk_res.strip().removeprefix("```json").removesuffix("```").strip()
+                                # The job's model, then (fallback on) its OCR fallback list, else the
+                                # global model on the same provider: the ladder a redo walks too.
+                                ladder = redo_ocr_ladder(
+                                    provider, vlm_model or OCR_CONFIG.vlm_model, use_fallback_models, job_data
+                                )
+                                for rung, user_model in enumerate(ladder):
+                                    if rung:
+                                        logger.warning(
+                                            f"[OCR] Chunk {chunk_idx + 1}: falling back to model '{user_model}'..."
                                         )
-                                        results_list = parsed.get("results", [])
-                                        if results_list:
-                                            logger.info(
-                                                f"[OCR] Successfully processed chunk {chunk_idx + 1} using model '{user_model}'"
+                                    try:
+                                        chunk_res = try_cloud_ai_vision_batch(
+                                            provider,
+                                            api_key,
+                                            user_model,
+                                            chunk,
+                                            schema,
+                                            system_prompt=sys_prompt,
+                                            routing_strategy=routing_strategy,
+                                        )
+                                        if chunk_res:
+                                            parsed = json.loads(
+                                                chunk_res.strip().removeprefix("```json").removesuffix("```").strip()
                                             )
-                                            vlm_models_used.append(user_model)
-
-                                    if not chunk_res or not results_list:
-                                        # Fallback to global default model (only if use_fallback_models is True)
-                                        global_model = OCR_CONFIG.vlm_model
-                                        global_provider = OCR_CONFIG.provider
-                                        if (
-                                            use_fallback_models
-                                            and global_provider == provider
-                                            and global_model
-                                            and global_model != user_model
-                                        ):
-                                            logger.warning(
-                                                f"[OCR] Falling back to global default VLM model '{global_model}'..."
-                                            )
-                                            chunk_res = try_cloud_ai_vision_batch(
-                                                provider,
-                                                api_key,
-                                                global_model,
-                                                chunk,
-                                                schema,
-                                                system_prompt=sys_prompt,
-                                                routing_strategy=routing_strategy,
-                                            )
-                                            if chunk_res:
-                                                parsed = json.loads(
-                                                    chunk_res.strip()
-                                                    .removeprefix("```json")
-                                                    .removesuffix("```")
-                                                    .strip()
-                                                )
-                                                results_list = parsed.get("results", [])
-                                                if results_list:
-                                                    logger.warning(
-                                                        f"[OCR] Successfully processed chunk {chunk_idx + 1} using global fallback model '{global_model}'"
-                                                    )
-                                                    vlm_models_used.append(global_model)
-                                        else:
-                                            logger.warning(
-                                                "[OCR] No fallback applied (global provider different or model identical)."
-                                            )
-
-                                except Exception as parse_err:
-                                    logger.error(f"[OCR] Failed for model on chunk {chunk_idx + 1}: {parse_err}")
+                                            results_list = parsed.get("results", [])
+                                    except Exception as parse_err:
+                                        logger.error(
+                                            f"[OCR] Model '{user_model}' failed on chunk {chunk_idx + 1}: {parse_err}"
+                                        )
+                                        results_list = []
+                                    if results_list:
+                                        logger.info(
+                                            f"[OCR] Successfully processed chunk {chunk_idx + 1} using model '{user_model}'"
+                                        )
+                                        vlm_models_used.append(user_model)
+                                        break
+                                else:
+                                    if len(ladder) == 1:
+                                        logger.warning(
+                                            "[OCR] No fallback applied (fallback off, no fallback list, "
+                                            "or global provider different or model identical)."
+                                        )
                             else:
                                 local_model = job_data.get("ocrModel") or os.environ.get("LOCAL_VLM_MODEL", "").strip()
                                 if local_model:
