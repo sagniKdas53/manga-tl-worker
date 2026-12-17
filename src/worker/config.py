@@ -833,13 +833,17 @@ if OCR_CONFIG.provider == "openrouter" or TL_CONFIG.provider == "openrouter" or 
         models_to_check.append(QA_CONFIG.vlm_model)
 
     if models_to_check:
-        try:
-            update_model_costs(list(set(models_to_check)))
-        except ValueError as e:
-            logger.critical(f"Startup failed: {e}")
-            import sys
-
-            sys.exit(1)
+        # A configured model OpenRouter has retired used to stop the worker here (sys.exit). Model
+        # sync replaces that: the job's own model and fallback list decide what runs, and the
+        # backend warns about a retired model that has nothing to fall back to. A worker that
+        # refuses to boot over one env default took every other stage down with it.
+        for model in sorted(set(models_to_check)):
+            try:
+                update_model_costs([model])
+            except ValueError as e:
+                logger.error(
+                    f"Configured model {model} is not usable on OpenRouter; jobs that name it will fail over or fail: {e}"
+                )
 
     # The fallback lists are reachable models too, and an unpriced one is recorded as "cost
     # unknown" for every call it serves — google/gemini-3.5-flash sits in all four lists and is the

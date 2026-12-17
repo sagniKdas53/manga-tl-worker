@@ -15,8 +15,13 @@ What a refresh does (unchanged from the workflow):
   models for each task (``FREE_LIMIT`` per task);
 * NVIDIA publishes no price or capability data, so its shortlist is only verified against the
   live catalog and labelled as free credits;
-* a default model missing from a live catalog aborts the whole refresh — a partial catalog must
-  never reach the UI.
+* a default model missing from a live catalog keeps its entry and is reported under
+  ``defaultsMissing``. It used to abort the whole refresh, which froze prices and free models
+  without anything visible: one retired default stopped every other update.
+
+Each successful run also records which model IDs each fetched catalog lists (``LIVE_MODELS_KEY``)
+and announces it on ``SYNCED_CHANNEL``. The backend checks every model the owner has selected
+against that set, which is how a retired model is found and cleaned up (model sync).
 
 What is new here: a best-value report per task (paid models ranked by intelligence per dollar),
 stored alongside the refresh report so cheap, strong models can be found without reading the
@@ -28,6 +33,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -50,6 +56,14 @@ VALUE_LIMIT = 5
 #: the file it was derived from); ``REPORT_KEY`` holds what the last run did or why it failed.
 DOCUMENT_KEY = "system:providers:document"
 REPORT_KEY = "system:providers:catalog-refresh"
+#: ``{provider: {"fetchedAt": iso, "ids": [...]}}`` for each catalog the last successful run
+#: fetched. A provider that was not fetched (NVIDIA without a key) is absent: unknown, not empty.
+LIVE_MODELS_KEY = "system:providers:live-models"
+#: Published after every successful run, so the backend can check saved models against the
+#: live IDs without polling. The message is the run's ``refreshedAt``.
+SYNCED_CHANNEL = "provider:catalog:synced"
+#: A manual sync this soon after the last run answers with that run's report instead of fetching.
+MIN_SYNC_INTERVAL_SECONDS = 60
 
 # Free catalogs contain classifiers, role-play models, and narrow domain models. They may be
 # useful elsewhere, but putting them in a production translation fallback list is misleading.
@@ -249,9 +263,8 @@ def refresh_openrouter(provider: dict[str, Any], catalog: list[dict[str, Any]]) 
     defaults = _defaults(provider)
     changes: list[str] = []
 
-    missing_defaults = sorted(defaults - live.keys())
-    if missing_defaults:
-        raise RefreshError(f"OpenRouter defaults missing from the live catalog: {', '.join(missing_defaults)}")
+    for model_id in sorted(defaults - live.keys()):
+        changes.append(f"openrouter: default model {model_id} is not in the live catalog; kept as configured")
 
     for task, entries in (provider.get("models") or {}).items():
         if task not in FREE_LIMIT or not isinstance(entries, list):
@@ -269,6 +282,12 @@ def refresh_openrouter(provider: dict[str, Any], catalog: list[dict[str, Any]]) 
             model_id = entry.get("id")
             model = live.get(model_id)
             if entry.get("pinned") or model_id in defaults:
+                if model is None and model_id in defaults:
+                    # A default has to stay selectable: dropping it would leave every setting that
+                    # inherits it naming a model the catalog does not offer. Kept as it was; the
+                    # backend's model sync reports it once it has been gone long enough.
+                    curated.append(copy.deepcopy(entry))
+                    continue
                 if model is None:
                     changes.append(f"openrouter/{task}: removed unavailable pinned model {model_id}")
                     continue
@@ -313,9 +332,8 @@ def refresh_nvidia(provider: dict[str, Any], catalog: list[dict[str, Any]]) -> l
     defaults = _defaults(provider)
     changes: list[str] = []
 
-    missing_defaults = sorted(defaults - live.keys())
-    if missing_defaults:
-        raise RefreshError(f"NVIDIA defaults missing from the live catalog: {', '.join(missing_defaults)}")
+    for model_id in sorted(defaults - live.keys()):
+        changes.append(f"nvidia: default model {model_id} is not in the live catalog; kept as configured")
 
     for task, entries in (provider.get("models") or {}).items():
         if not isinstance(entries, list):
@@ -323,6 +341,9 @@ def refresh_nvidia(provider: dict[str, Any], catalog: list[dict[str, Any]]) -> l
         refreshed: list[dict[str, Any]] = []
         for entry in entries:
             model_id = entry.get("id")
+            if model_id not in live and model_id in defaults:
+                refreshed.append(copy.deepcopy(entry))
+                continue
             if model_id not in live:
                 changes.append(f"nvidia/{task}: removed unavailable model {model_id}")
                 continue
@@ -355,6 +376,37 @@ def refresh_document(
             raise RefreshError("providers.json is missing provider nvidia")
         changes.extend(refresh_nvidia(providers["nvidia"], nvidia_catalog))
     return updated, changes
+
+
+def defaults_missing(
+    document: dict[str, Any],
+    openrouter_catalog: list[dict[str, Any]],
+    nvidia_catalog: list[dict[str, Any]] | None,
+) -> list[str]:
+    """``provider/model`` for each configured default the fetched catalogs do not list."""
+    providers = document.get("providers") or {}
+    missing: list[str] = []
+    for name, catalog in (("openrouter", openrouter_catalog), ("nvidia", nvidia_catalog)):
+        if catalog is None or name not in providers:
+            continue
+        live = {model.get("id") for model in catalog if model.get("id")}
+        missing += [f"{name}/{model_id}" for model_id in sorted(_defaults(providers[name]) - live)]
+    return missing
+
+
+def live_models(
+    openrouter_catalog: list[dict[str, Any]],
+    nvidia_catalog: list[dict[str, Any]] | None,
+    fetched_at: str,
+) -> dict[str, Any]:
+    """The live IDs per fetched provider, for ``LIVE_MODELS_KEY``. NVIDIA only when it was fetched."""
+    live: dict[str, Any] = {}
+    for name, catalog in (("openrouter", openrouter_catalog), ("nvidia", nvidia_catalog)):
+        if catalog is None:
+            continue
+        ids = sorted({str(model["id"]) for model in catalog if model.get("id")})
+        live[name] = {"fetchedAt": fetched_at, "ids": ids}
+    return live
 
 
 def blended_price_per_million(model: dict[str, Any]) -> float | None:
@@ -403,12 +455,33 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()  # noqa: UP017
 
 
+_REFRESHER: CatalogRefresher | None = None
+
+
+def get_refresher(loader=None, redis_client=None) -> CatalogRefresher:
+    """The worker's one refresher, shared by the timer and the sync endpoint (so they share a lock)."""
+    global _REFRESHER
+    if _REFRESHER is None:
+        if loader is None or redis_client is None:
+            from worker.config import redis_client as default_redis
+            from worker.provider_config import get_config_loader
+
+            loader = loader or get_config_loader()
+            redis_client = redis_client if redis_client is not None else default_redis
+        _REFRESHER = CatalogRefresher(loader, redis_client)
+    return _REFRESHER
+
+
 class CatalogRefresher:
     """Runs the refresh against a live ``ProviderConfigLoader`` and records the result in Redis."""
 
     def __init__(self, loader, redis_client):
         self.loader = loader
         self.redis = redis_client
+        # The timer and a "Sync models now" request can arrive together; one run at a time.
+        self._lock = threading.Lock()
+        self.last_report: dict[str, Any] | None = None
+        self._last_run = 0.0
 
     def _nvidia_key(self) -> str:
         provider = self.loader.providers.get("nvidia")
@@ -448,8 +521,24 @@ class CatalogRefresher:
         logger.info(f"Catalog refresh: restored the document refreshed at {stored.get('refreshedAt')}")
         return True
 
+    def sync_now(self) -> dict[str, Any]:
+        """A refresh asked for by the owner: run one now and return its report.
+
+        Within ``MIN_SYNC_INTERVAL_SECONDS`` of the last run (and while one is running) the last
+        report is returned instead, so repeated clicks fetch the catalogs once.
+        """
+        with self._lock:
+            if self.last_report is not None and time.monotonic() - self._last_run < MIN_SYNC_INTERVAL_SECONDS:
+                return self.last_report
+            self._run_locked()
+            return self.last_report or {}
+
     def run_once(self) -> list[str]:
         """Fetch, merge, apply, publish. Never raises; the outcome is logged and stored under REPORT_KEY."""
+        with self._lock:
+            return self._run_locked()
+
+    def _run_locked(self) -> list[str]:
         started = time.monotonic()
         report: dict[str, Any] = {"refreshedAt": _utcnow(), "ok": False, "changes": [], "valueCandidates": {}}
         try:
@@ -464,6 +553,9 @@ class CatalogRefresher:
             updated, changes = refresh_document(base, openrouter, nvidia)
             report["valueCandidates"] = {task: value_candidates(openrouter, task) for task in FREE_LIMIT}
             report["pinsMissing"] = missing_pins(openrouter)
+            report["defaultsMissing"] = defaults_missing(base, openrouter, nvidia)
+            for model in report["defaultsMissing"]:
+                logger.warning(f"Catalog refresh: default model {model} is not in its provider's live catalog")
             if nvidia is None:
                 report["nvidia"] = "skipped: no NVIDIA_API_KEY, shortlist left as configured"
 
@@ -475,6 +567,10 @@ class CatalogRefresher:
                 DOCUMENT_KEY,
                 {"sourceMtime": self.loader._loaded_mtime, "refreshedAt": report["refreshedAt"], "document": updated},
             )
+
+            live = live_models(openrouter, nvidia, report["refreshedAt"])
+            self._store(LIVE_MODELS_KEY, live)
+            report["liveModelCounts"] = {name: len(entry["ids"]) for name, entry in live.items()}
 
             report["ok"] = True
             report["changes"] = changes
@@ -496,6 +592,19 @@ class CatalogRefresher:
             return []
         finally:
             self._store(REPORT_KEY, report)
+            self.last_report = report
+            self._last_run = time.monotonic()
+            if report.get("ok"):
+                self._announce(report["refreshedAt"])
+
+    def _announce(self, refreshed_at: str) -> None:
+        """Tell the backend the live IDs changed (after the report is stored, so it can read both)."""
+        if not self.redis:
+            return
+        try:
+            self.redis.publish(SYNCED_CHANNEL, refreshed_at)
+        except Exception as e:
+            logger.warning(f"Catalog refresh: could not publish {SYNCED_CHANNEL}: {e}")
 
     def _store(self, key: str, value: dict[str, Any]) -> None:
         if not self.redis:
