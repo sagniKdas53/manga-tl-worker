@@ -34,6 +34,7 @@ from worker.services.job_outcome import mark_settled_by_callback
 from worker.services.late_usage import CallScope, abandon, run_in_scope, target_from_attempt
 from worker.services.llm_client import is_cooling_down, provider_park_remaining
 from worker.services.qa_coverage import LOCAL, fill_coverage
+from worker.services.reasoning import answer_budget, deadline_factor, qa_answer_tokens
 from worker.services.refusal import (
     agreeing_outputs,
     classify_structured,
@@ -135,7 +136,9 @@ def _ask_vlm_with_deadline(label, fn, *args, outcome=None, provider=None):
         if outcome is not None:
             outcome["late_backlog"] = True
         return None
-    deadline = deadline_for(provider, label, QA_VLM_MODEL_DEADLINE_S)
+    # A reasoning effort stretches the usual deadline (services/reasoning.py): at "high" a model
+    # thinks for minutes, and a reply abandoned at 55 s is as lost as one cut off at max_tokens.
+    deadline = deadline_for(provider, label, QA_VLM_MODEL_DEADLINE_S * deadline_factor())
     scope = CallScope(target_from_attempt(), label=label)
     start = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qa-vlm")
@@ -1002,7 +1005,8 @@ def _process_qa_hybrid(job_data):
             user_model = model or job_data.get("qaLlmModel") or QA_CONFIG.llm_model
             # AUDIT-Q3: dropped a `cache_key` that was built, logged with a hardcoded (hit=False)
             # and then thrown away. There is no QA cache, so the line reported a 0% hit rate.
-            reply = _qa_cloud_llm(provider, api_key, user_model, prompt, routing_strategy, outcome=outcome)
+            with answer_budget(qa_answer_tokens(len(missing))):
+                reply = _qa_cloud_llm(provider, api_key, user_model, prompt, routing_strategy, outcome=outcome)
         reply = _usable_reply(provider, model, reply, stage="qa_llm", outcome=outcome)
         parsed = _parse_qa_response(reply)
         if parsed is None:
@@ -1404,7 +1408,8 @@ You MUST return a JSON object containing a "results" key with an array of object
 
     def attempt_llm(prov, model_override=None):
         user_model = model_override or job_data.get("qaLlmModel") or QA_CONFIG.llm_model
-        return _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy)
+        with answer_budget(qa_answer_tokens(len(regions_metadata))):
+            return _qa_cloud_llm(prov, api_key, user_model, prompt, routing_strategy)
 
     local_only = provider in ("ollama", "lmstudio")
     if local_only:
@@ -1987,20 +1992,22 @@ def _vision_asker(
             reply = try_local_vlm_vision(local_vlm_model, prompt, image_base64, QA_VLM_JSON_SCHEMA)
         else:
             # The deadline belongs to the model really called: with no model set that is the
-            # provider's default, which _qa_cloud_vlm only resolves inside the call.
-            reply = _ask_vlm_with_deadline(
-                model or _qa_default_model(provider, "qaVLM") or model,
-                functools.partial(_qa_cloud_vlm, outcome=outcome),
-                provider,
-                api_key,
-                model,
-                prompt,
-                image_base64,
-                routing_strategy,
-                QA_VLM_JSON_SCHEMA,
-                outcome=outcome,
-                provider=provider,
-            )
+            # provider's default, which _qa_cloud_vlm only resolves inside the call. The answer
+            # budget holds one verdict per region asked about (the call's thread copies it).
+            with answer_budget(qa_answer_tokens(len(targets) + len(uncertain))):
+                reply = _ask_vlm_with_deadline(
+                    model or _qa_default_model(provider, "qaVLM") or model,
+                    functools.partial(_qa_cloud_vlm, outcome=outcome),
+                    provider,
+                    api_key,
+                    model,
+                    prompt,
+                    image_base64,
+                    routing_strategy,
+                    QA_VLM_JSON_SCHEMA,
+                    outcome=outcome,
+                    provider=provider,
+                )
         if logger.isEnabledFor(logging.DEBUG) and reply:
             logger.debug(f"[QA] Raw VLM Response ({model}): {reply}")
         reply = _usable_reply(provider, model, reply, stage="qa_vlm", outcome=outcome)
