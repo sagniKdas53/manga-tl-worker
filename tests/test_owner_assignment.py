@@ -12,7 +12,7 @@ def _quad(x, y, width=80, height=20):
     return [[x, y], [x + width, y], [x + width, y + height], [x, y + height]]
 
 
-def _decision(*, groups, quads=None, masks=None, recognition=None, scale=1.0):
+def _decision(*, groups, quads=None, masks=None, recognition=None, scale=1.0, cut_outline=False):
     quads = quads or [_quad(20, 30), _quad(25, 65)]
     recognition = recognition or [{"sourceStyle": {"fill": "black", "weight": "regular"}} for _ in quads]
     return assign_captured_owners(
@@ -23,6 +23,7 @@ def _decision(*, groups, quads=None, masks=None, recognition=None, scale=1.0):
         candidate_groups=groups,
         detector_masks=masks if masks is not None else [_CONTAINER],
         scale_transform={"ocr_to_source": {"scale_x": scale, "scale_y": scale}},
+        cut_outline=cut_outline,
     )
 
 
@@ -94,6 +95,63 @@ def test_a_column_mostly_outside_the_balloon_is_still_not_contained():
     assert decision.reason == "incomplete-validated-container"
     assert decision.diagnostics["container_ids"] == ["balloon", "balloon", None]
     assert decision.diagnostics["container_coverage"][2] < 0.75
+
+
+def _cut_outline_decision(last, cut_outline=True):
+    """Two columns inside a balloon whose outline stops at y=200, and a third column given by the test."""
+    balloon = {"id": "balloon", "format": "polygon", "points": _quad(0, 0, width=300, height=200)}
+    columns = [_quad(200, 20, width=30, height=170), _quad(165, 20, width=30, height=170), last]
+    return _decision(groups=[[0, 1, 2]], quads=columns, recognition=[{}] * 3, masks=[balloon], cut_outline=cut_outline)[
+        0
+    ]
+
+
+def test_a_column_the_balloon_outline_cuts_through_stays_with_its_group():
+    # 110 of its 180 px are inside.
+    decision = _cut_outline_decision(_quad(130, 90, width=30, height=180))
+
+    assert decision.state == "assigned"
+    assert decision.reason == "cut-outline-continuous-lines"
+    assert decision.diagnostics["container_ids"] == ["balloon", "balloon", None]
+    assert decision.diagnostics["geometry_attached_container"] == "balloon"
+
+
+def test_cut_outline_is_off_by_default_in_the_decision():
+    decision = _cut_outline_decision(_quad(130, 90, width=30, height=180), cut_outline=False)
+
+    assert decision.reason == "incomplete-validated-container"
+
+
+def test_cut_outline_leaves_out_a_side_note_in_smaller_letters():
+    decision = _cut_outline_decision(_quad(145, 90, width=16, height=180))
+
+    assert decision.reason == "incomplete-validated-container"
+
+
+def test_cut_outline_leaves_out_a_column_mostly_outside_the_balloon():
+    decision = _cut_outline_decision(_quad(130, 120, width=30, height=180))
+
+    assert decision.reason == "incomplete-validated-container"
+
+
+def test_cut_outline_needs_most_columns_proven_inside():
+    balloon = {"id": "balloon", "format": "polygon", "points": _quad(0, 0, width=300, height=200)}
+    columns = [_quad(200, 20, width=30, height=170)] + [_quad(x, 90, width=30, height=180) for x in (165, 130)]
+    decision = _decision(groups=[[0, 1, 2]], quads=columns, recognition=[{}] * 3, masks=[balloon], cut_outline=True)[0]
+
+    assert decision.reason == "incomplete-validated-container"
+
+
+def test_cut_outline_measures_a_tilted_column_along_its_slant():
+    """Three parallel tilted columns: their upright boxes are far wider than their letters."""
+    balloon = {"id": "balloon", "format": "polygon", "points": _quad(0, 0, width=300, height=200)}
+    tilted = [
+        [[x, y], [x + 30, y], [x + 70, y + h], [x + 40, y + h]]
+        for x, y, h in ((200, 10, 170), (160, 10, 170), (120, 60, 220))
+    ]
+    decision = _decision(groups=[[0, 1, 2]], quads=tilted, recognition=[{}] * 3, masks=[balloon], cut_outline=True)[0]
+
+    assert decision.reason == "cut-outline-continuous-lines"
 
 
 def test_overlapping_boxes_do_not_assign_an_owner_without_a_container():

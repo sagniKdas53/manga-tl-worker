@@ -32,6 +32,7 @@ from worker.config import (
     OCR_BALLOON_WALL_STROKE,
     OCR_COMPONENT_MAX_AREA_FRACTION,
     OCR_CONFIG,
+    OCR_CUT_OUTLINE,
     OCR_JOIN_SPLIT_LINES,
     OCR_LINE_READING_ORDER,
     OCR_MERGE_THRESHOLD,
@@ -216,14 +217,15 @@ def attach_live_owner_decisions(
     persist_groups=None,
     join_split_lines=OCR_JOIN_SPLIT_LINES,
     staggered_lines=OCR_STAGGERED_LINES,
+    cut_outline=OCR_CUT_OUTLINE,
 ):
     """Persist F01's decision with every member of each normal-runtime component.
 
     Every group is evaluated, but only the first ``persist_groups`` (all, by default) write their
     decision into the members' provenance. The owner veto evaluates one component against the
     rest as singletons; writing those singletons' decisions would overwrite what earlier
-    components recorded. ``join_split_lines`` (AUDIT-R21) and ``staggered_lines`` (B3) are passed to
-    the owner decision.
+    components recorded. ``join_split_lines`` (AUDIT-R21), ``staggered_lines`` (B3) and
+    ``cut_outline`` are passed to the owner decision.
     """
 
     raw_quads = [
@@ -239,6 +241,7 @@ def attach_live_owner_decisions(
         scale_transform={"ocr_to_source": {"scale_x": 1.0, "scale_y": 1.0}},
         join_split_lines=join_split_lines,
         staggered_lines=staggered_lines,
+        cut_outline=cut_outline,
     )
     persisted = candidate_groups if persist_groups is None else candidate_groups[:persist_groups]
     for decision, component in zip(decisions[: len(persisted)], persisted, strict=True):
@@ -256,6 +259,7 @@ def owner_aware_grouping_context(
     join_split_lines=OCR_JOIN_SPLIT_LINES,
     split_at_breaks=OCR_SPLIT_VETOED_AT_BREAKS,
     staggered_lines=OCR_STAGGERED_LINES,
+    cut_outline=OCR_CUT_OUTLINE,
 ):
     """Attach one F01 decision to each live component and veto unproven joins.
 
@@ -263,9 +267,10 @@ def owner_aware_grouping_context(
     supplies the only candidate container for this grouping call. A rejected decision can only
     split a component; it never promotes a merge or cleanup authority. With ``split_at_breaks``
     a rejected component is first cut where its lines break, and each run is decided again.
+    ``cut_outline`` applies to the grouping only, never to the balloon join.
     """
 
-    def owner_veto(component, regions):
+    def decide(component, regions, cut_outline):
         candidate_groups = [component] + [[index] for index in range(len(regions)) if index not in component]
         decision = attach_live_owner_decisions(
             regions,
@@ -274,8 +279,15 @@ def owner_aware_grouping_context(
             persist_groups=1,
             join_split_lines=join_split_lines,
             staggered_lines=staggered_lines,
+            cut_outline=cut_outline,
         )[0].to_dict()
         return None if decision["state"] == "assigned" else decision["reason"]
+
+    def owner_veto(component, regions):
+        return decide(component, regions, cut_outline)
+
+    def join_veto(component, regions):
+        return decide(component, regions, False)
 
     def owner_split(component, regions):
         quads = [
@@ -291,6 +303,7 @@ def owner_aware_grouping_context(
         owner_veto=owner_veto,
         page_area=base_context.page_area if base_context is not None else None,
         owner_split=owner_split if split_at_breaks else None,
+        join_veto=join_veto if cut_outline else None,
     )
 
 

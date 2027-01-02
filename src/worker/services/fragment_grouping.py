@@ -95,6 +95,8 @@ class GroupingContext:
             Off by default: a vetoed component then splits into singletons, as before.
         group_join: Called last with the final groups. Returns them, possibly with some joined
             (B3b, `balloon_join.join_balloon_groups`). Off by default.
+        join_veto: The check ``group_join`` judges its pairs with, when it must be stricter than
+            ``owner_veto``. ``None`` uses ``owner_veto``.
     """
 
     clearance: Callable[[tuple[float, float], tuple[float, float]], float] | None = None
@@ -103,6 +105,7 @@ class GroupingContext:
     page_area: float | None = None
     owner_split: Callable[[list[int], list], list[list[int]] | None] | None = None
     group_join: Callable[[list[list[int]], list], list[list[int]]] | None = None
+    join_veto: Callable[[list[int], list], str | None] | None = None
 
 
 # Floor for the halving in `_split_oversized`. Below a twentieth of a character the budget joins

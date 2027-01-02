@@ -588,6 +588,12 @@ OCR_WAIST_ADJACENT_LINE_GAP = float(os.environ.get("OCR_WAIST_ADJACENT_LINE_GAP"
 # pairs, 0 false merges) do not. "false" restores the neighbour-by-neighbour check.
 OCR_STAGGERED_LINES = os.environ.get("OCR_STAGGERED_LINES", "true").strip().lower() in ("1", "true", "yes")
 
+# The owner veto keeps a balloon's lines together when the detector's outline stops short and cuts
+# through some of them: most lines proven inside, the rest at least half inside the same balloon and
+# the same letter size. Without it one uncovered column split the whole balloon into pieces set on top
+# of each other (ja/sample252). "false" restores the split.
+OCR_CUT_OUTLINE = os.environ.get("OCR_CUT_OUTLINE", "true").strip().lower() in ("1", "true", "yes")
+
 # B3b: inside one balloon, two groups are joined when their pieces, regrouped on their own with this
 # bigger budget (in characters), make one group. The 0.35 budget leaves real gaps of 0.8-2
 # characters between a balloon's columns (ja/sample27, 25, 258) and the hole a column the OCR

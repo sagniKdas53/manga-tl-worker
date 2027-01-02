@@ -307,3 +307,26 @@ def test_a_fragment_id_does_not_move_when_the_pipeline_annotates_the_fragment():
 
     assert fragment_id(annotated) == fragment_id(plain)
     assert _source_fields(plain) == plain, "nothing OCR itself reported is dropped"
+
+
+def test_the_cut_outline_rule_never_reaches_the_balloon_join():
+    """The join's bigger budget reaches a neighbouring balloon, so its check stays the strict one."""
+    balloon = [{"format": "polygon", "id": "b", "points": [[0, 0], [300, 0], [300, 200], [0, 200]]}]
+    regions = [
+        {
+            "fragmentId": f"f{x}",
+            "text": "あ",
+            "confidence": 1.0,
+            "x": x,
+            "y": y,
+            "width": 30,
+            "height": h,
+            "sourceQuad": [[x, y], [x + 30, y], [x + 30, y + h], [x, y + h]],
+        }
+        for x, y, h in ((200, 20, 170), (165, 20, 170), (130, 90, 180))
+    ]
+
+    context = owner_aware_grouping_context(None, balloon, cut_outline=True)
+    assert context.owner_veto([0, 1, 2], regions) is None
+    assert context.join_veto([0, 1, 2], regions) == "incomplete-validated-container"
+    assert owner_aware_grouping_context(None, balloon, cut_outline=False).join_veto is None
