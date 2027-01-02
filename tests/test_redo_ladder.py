@@ -209,3 +209,36 @@ def test_no_failover_with_fallbacks_off(backend, failover_target):
         process_region_redo(_job(useFallbackModels=False))
     assert models.asked == [("P", "full")]
     assert _callback(backend)["failureReason"] == "unavailable"
+
+
+@pytest.fixture
+def retired(monkeypatch):
+    from worker.services import retired_models
+
+    redis = MagicMock()
+    monkeypatch.setattr("worker.config.redis_client", redis)
+
+    def publish(value):
+        redis.get.return_value = json.dumps(value)
+        retired_models.reset_cache()
+
+    yield publish
+    retired_models.reset_cache()
+
+
+def test_a_retired_primary_hands_its_place_to_the_first_live_fallback(backend, retired):
+    """Model sync: the primary 404s once retired, so the redo starts on the fallback list."""
+    retired({"openrouter": {"P": {"missingSince": "2026-12-15T00:00:00Z"}, "F": {}}})
+    plan = {("M", "full"): REFUSE, ("G", "full"): "Filler line."}
+    with scripted_redo(plan) as models:
+        process_region_redo(_job(tlModelList=["M"]))
+    # F is retired too, so the decline goes to G.
+    assert models.asked == [("M", "full"), ("G", "full")]
+    assert _callback(backend)["modelIdentifier"] == "openrouter/G"
+
+
+def test_a_redo_that_names_its_model_still_asks_it(backend, retired):
+    retired({"openrouter": {"P": {}}})
+    with scripted_redo({("P", "bare"): "Filler line."}) as models:
+        process_region_redo(_job(tlModelList=["M"], bareContext=True))
+    assert models.asked == [("P", "bare")]

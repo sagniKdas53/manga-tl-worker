@@ -6,6 +6,7 @@ import requests
 
 from worker.config import CALLBACK_URL, backend_headers, logger
 from worker.services.ocr import perform_redo_ocr
+from worker.services.retired_models import live_chain, without_retired
 from worker.services.translation import (
     build_context_string,
     resolve_fallback_target,
@@ -128,6 +129,8 @@ def redo_translation(job_data, image_info, region, request_id):
     target_lang = job_data.get("targetLanguage") or "en"
     schema = translation_schema(bool(job_data.get("refusalFields")))
 
+    # Model sync: retired alternates are never chosen (see the ordinary chain below for the primary).
+    refusal_list = without_retired(provider, refusal_list)
     first = primary
     alternates = refusal_list
     if start_at_fallback:
@@ -149,6 +152,11 @@ def redo_translation(job_data, image_info, region, request_id):
         else None
     )
     ordinary = [] if (bare or start_at_fallback) else ordinary_alternates(job_data, provider, first, fallback_target)
+    if ordinary and use_fallback:
+        # A retired model hands its place to the first live fallback. A redo that names its model
+        # (bare, or on the alternate) asks that model: the owner chose it.
+        chain = live_chain(provider, [first, *ordinary], stage="Translation redo", req_prefix=req_prefix)
+        first, ordinary = chain[0], chain[1:]
     context_str = "" if bare else (page_context_for_region(image_info, region["id"]) or "")
 
     def credential_failover():
