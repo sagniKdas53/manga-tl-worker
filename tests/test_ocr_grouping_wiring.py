@@ -327,6 +327,7 @@ def test_the_cut_outline_rule_never_reaches_the_balloon_join():
     ]
 
     context = owner_aware_grouping_context(None, balloon, cut_outline=True)
+    assert context.owner_veto is not None and context.join_veto is not None
     assert context.owner_veto([0, 1, 2], regions) is None
     assert context.join_veto([0, 1, 2], regions) == "incomplete-validated-container"
     assert owner_aware_grouping_context(None, balloon, cut_outline=False).join_veto is None
