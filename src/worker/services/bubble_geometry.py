@@ -11,6 +11,7 @@ character from the edge, because balloons have margins. Text distance cannot sep
 cases -- the gap distributions overlap -- and this can.
 """
 
+import math
 import os
 from collections.abc import Sequence
 from typing import Any, overload
@@ -24,6 +25,9 @@ from worker.services.fragment_grouping import GroupingContext
 # minimum over the samples is the waist; 32 is dense enough that a one-stroke constriction is not
 # stepped over on a 1600px page, and the sampling is pure array indexing.
 CLEARANCE_SAMPLES = 32
+
+# `body_outline` only takes a tail off. Losing more of the balloon than this is not a tail.
+BODY_MIN_AREA_SHARE = 0.8
 
 
 def mask_solidity(mask_polygon):
@@ -188,3 +192,37 @@ def simplify_mask_polygon(points, tolerance_px=None):
     if simplified.shape[0] < MIN_MASK_POLYGON_POINTS:
         simplified = contour
     return np.rint(simplified.reshape(-1, 2)).astype(int).tolist()
+
+
+def body_outline(mask_polygon, letter_size, image_size):
+    """The balloon's body: its outline without the tail, as a simplified polygon, or `None`.
+
+    Text is fitted to the outline's full width, and a tail is part of the outline, so a balloon
+    whose tail points sideways gets a box that runs over its own border. A tail is thinner than the
+    lettering, so an opening half a letter wide drops it and keeps the body. Bites the detector took
+    out of the body where lettering touches the border are narrower than a letter too, and a closing
+    of that size fills them.
+
+    The mask is carried on past the page edge first, or a balloon cut by the page would lose its
+    corners there. `None` means nothing was left that is worth using, and the caller keeps the
+    outline it has.
+    """
+    width, height = image_size
+    if not mask_polygon or len(mask_polygon) < 3 or letter_size <= 0:
+        return None
+    mask = np.zeros((height, width), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.array(mask_polygon, dtype=np.int32)], 255)  # type: ignore
+    area = cv2.countNonZero(mask)
+    pad = math.ceil(letter_size) + 1
+    padded = cv2.copyMakeBorder(mask, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    for operation, size in ((cv2.MORPH_OPEN, letter_size / 2), (cv2.MORPH_CLOSE, letter_size)):
+        side = 2 * round(size / 2) + 1
+        padded = cv2.morphologyEx(padded, operation, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (side, side)))
+    body = padded[pad : pad + height, pad : pad + width]
+    contours, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(contour) < BODY_MIN_AREA_SHARE * area:
+        return None
+    return simplify_mask_polygon(contour)

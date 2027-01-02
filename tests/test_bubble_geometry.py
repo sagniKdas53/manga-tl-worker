@@ -1,3 +1,8 @@
+import cv2
+import numpy as np
+
+from worker.services.bubble_geometry import body_outline
+
 # ---------------------------------------------------------------------------
 # AUDIT-R7 — mask polygon simplification
 # ---------------------------------------------------------------------------
@@ -74,3 +79,50 @@ def test_junk_input_is_handed_back_rather_than_raising():
     assert simplify_mask_polygon([]) == []
     ragged = [[0, 0], [1], [2, 2, 2]]
     assert simplify_mask_polygon(ragged) == ragged
+
+
+# A balloon 200 wide and 300 tall, with a tail 20 thick running 150 out of its right side.
+TAILED_BALLOON = [
+    [100, 100],
+    [300, 100],
+    [300, 240],
+    [450, 250],
+    [300, 260],
+    [300, 400],
+    [100, 400],
+]
+
+
+def _box(polygon):
+    return cv2.boundingRect(np.array(polygon, dtype=np.int32))
+
+
+def test_body_outline_takes_the_tail_off():
+    x, y, w, h = _box(body_outline(TAILED_BALLOON, 60, (600, 600)))
+
+    assert (x, y) == (100, 100)
+    assert 300 <= x + w <= 306
+    assert y + h == 401
+
+
+def test_body_outline_fills_a_bite_narrower_than_a_letter():
+    bitten = [[100, 100], [300, 100], [300, 200], [240, 210], [240, 230], [300, 240], [300, 400], [100, 400]]
+    body = np.array(body_outline(bitten, 60, (600, 600)), dtype=np.int32)
+
+    assert cv2.pointPolygonTest(np.array(bitten, dtype=np.int32), (270, 220), False) < 0
+    assert cv2.pointPolygonTest(body, (270, 220), False) > 0
+
+
+def test_body_outline_keeps_the_corners_of_a_balloon_the_page_edge_cuts():
+    cut = [[0, 300], [200, 300], [200, 599], [0, 599]]
+    body = np.array(body_outline(cut, 60, (600, 600)), dtype=np.int32)
+
+    assert cv2.pointPolygonTest(body, (1, 598), False) >= 0
+
+
+def test_body_outline_gives_up_when_too_little_is_left():
+    strip = [[100, 100], [500, 100], [500, 120], [100, 120]]
+
+    assert body_outline(strip, 60, (600, 600)) is None
+    assert body_outline(None, 60, (600, 600)) is None
+    assert body_outline(TAILED_BALLOON, 0, (600, 600)) is None

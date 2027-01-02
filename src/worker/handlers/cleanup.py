@@ -151,7 +151,10 @@ def _process_region(
     if geometry is None:
         return _region_result(region, "failed", ["cleanup region lacks usable geometry"])
     try:
-        result = reconstruct_region(image, *geometry, mode=mode, config=config)
+        # OCR can ask for a redraw on a region it knows a flat fill would damage. A mode the user
+        # picked wins over it.
+        region_mode = "aot" if mode == "auto" and region.get("cleanupMode") == "aot" else mode
+        result = reconstruct_region(image, *geometry, mode=region_mode, config=config)
         if result is None:
             # A degenerate crop or model failure is distinct from an uncertain empty mask.
             # R2's flat-plate/halo behaviour for this region

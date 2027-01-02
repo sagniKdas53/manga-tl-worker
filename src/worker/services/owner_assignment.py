@@ -18,6 +18,9 @@ from typing import Any, Literal
 
 OwnerState = Literal["assigned", "unknown"]
 
+# The reason recorded on every line of a group the cut-outline rule kept whole.
+CUT_OUTLINE_REASON = "cut-outline-continuous-lines"
+
 _MIN_ORIENTATION_ASPECT = 1.2
 _MAX_ANGLE_DELTA_DEGREES = 15.0
 _MIN_LATERAL_OVERLAP = 0.25
@@ -184,7 +187,7 @@ def assign_captured_owners(
             if len(members) == 2:
                 reason = "geometry-attached-continuous-lines"
             elif cut_outline and _outline_cuts_lines(evidence, container_ids, dict(containers)[container_id]):
-                reason = "cut-outline-continuous-lines"
+                reason = CUT_OUTLINE_REASON
             else:
                 decisions.append(_unknown(fragment_group_ids, "incomplete-validated-container", diagnostics))
                 continue
@@ -362,6 +365,20 @@ def _line_thickness(quad: Sequence[tuple[float, float]]) -> float:
     """A line's letter size along its own slant; `character_size` reads a tilted line as thicker."""
     a, b, c, d = quad
     return min(math.dist(a, b) + math.dist(c, d), math.dist(b, c) + math.dist(d, a)) / 2
+
+
+def cut_outline_letter_size(provenance: Any) -> float | None:
+    """The letter size of a merged region the cut-outline rule kept whole, or `None` for any other."""
+    fragments = provenance.get("fragments") if isinstance(provenance, dict) else None
+    sizes = []
+    for fragment in fragments or []:
+        line = fragment.get("provenance") or {}
+        if (line.get("ownerDecision") or {}).get("reason") != CUT_OUTLINE_REASON:
+            return None
+        quad = line.get("sourceQuad")
+        if quad and len(quad) == 4:
+            sizes.append(_line_thickness(quad))
+    return median(sizes) if sizes else None
 
 
 def _quad_inside_fraction(quad: Sequence[tuple[float, float]], polygon: Sequence[tuple[float, float]]) -> float:

@@ -54,7 +54,12 @@ from worker.config import (
 from worker.model_manager import get_local_ocr_backend, model_manager, resolve_local_ocr_model
 from worker.services.balloon_join import balloon_join
 from worker.services.bubble_detector import detect_bubbles_yolo
-from worker.services.bubble_geometry import bubble_grouping_context, gap_wall, simplify_mask_polygon
+from worker.services.bubble_geometry import (
+    body_outline,
+    bubble_grouping_context,
+    gap_wall,
+    simplify_mask_polygon,
+)
 from worker.services.fragment_grouping import (
     MIN_THRESHOLD_RATIO,
     GroupingConfig,
@@ -67,6 +72,7 @@ from worker.services.ocr import parse_paddle_ocr_results, parse_rapid_ocr_result
 from worker.services.ocr_capture import capture_observed_ocr_grouping
 from worker.services.owner_assignment import (
     assign_captured_owners,
+    cut_outline_letter_size,
     has_rotated_lines,
     split_at_column_steps,
     split_at_line_breaks,
@@ -738,6 +744,15 @@ def get_split_polygon(mask, bbox, img_w, img_h, margin=20):
         raise e
 
 
+def safe_rect_inside(polygon, img_w, img_h):
+    """The box of the polygon drawn in by `YOLO_MASK_EROSION`, or of the polygon if nothing is left."""
+    mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.array(polygon, dtype=np.int32)], 255)  # type: ignore
+    side = 2 * YOLO_MASK_EROSION + 1
+    eroded = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (side, side)), iterations=1)
+    return cv2.boundingRect(eroded if cv2.countNonZero(eroded) else mask)
+
+
 def detect_bubble_contour(img, ocr_x, ocr_y, ocr_w, ocr_h):
     """Find the contour of the speech bubble containing the OCR region and return its bounding box."""
     if img is None:
@@ -1288,17 +1303,7 @@ def process_ocr(job_data):
                         poly_pts = get_split_polygon(bubble_mask, r_box, img_w, img_h, margin=20)
                         if poly_pts:
                             sp_x, sp_y, sp_w, sp_h = cv2.boundingRect(np.array(poly_pts, dtype=np.int32))
-                            split_mask = np.zeros((img_h, img_w), dtype=np.uint8)
-                            cv2.fillPoly(split_mask, [np.array(poly_pts, dtype=np.int32)], 255)  # type: ignore
-                            erosion_px = YOLO_MASK_EROSION
-                            kernel_erode = cv2.getStructuringElement(
-                                cv2.MORPH_ELLIPSE,
-                                (2 * erosion_px + 1, 2 * erosion_px + 1),
-                            )
-                            eroded_split_mask = cv2.erode(split_mask, kernel_erode, iterations=1)
-                            if cv2.countNonZero(eroded_split_mask) == 0:
-                                eroded_split_mask = split_mask
-                            sx, sy, sw, sh = cv2.boundingRect(eroded_split_mask)
+                            sx, sy, sw, sh = safe_rect_inside(poly_pts, img_w, img_h)
                             container_resolution = "resolved-local-split"
                         else:
                             poly_pts = None
@@ -1311,11 +1316,24 @@ def process_ocr(job_data):
                             sx, sy, sw, sh = sp_x, sp_y, sp_w, sp_h
                             container_resolution = "review-local-split-failed"
 
+                    # A balloon kept whole past its cut outline: its lettering touches the border and
+                    # its box may take in the tail. Fit the text to the body, and have the border
+                    # redrawn where the lettering is erased from it; a flat fill leaves a gap there.
+                    letter_size = cut_outline_letter_size(r_sub.get("ownershipProvenance"))
+                    if letter_size:
+                        body = body_outline(poly_pts, letter_size, (img_w, img_h))
+                        if body:
+                            poly_pts = body
+                            sp_x, sp_y, sp_w, sp_h = cv2.boundingRect(np.array(body, dtype=np.int32))
+                            sx, sy, sw, sh = safe_rect_inside(body, img_w, img_h)
+
                     provenance = r_sub.get("ownershipProvenance")
                     if isinstance(provenance, dict):
                         provenance = provenance | {"containerResolution": container_resolution}
                     else:
                         provenance = {"containerResolution": container_resolution}
+                    if letter_size:
+                        provenance["cleanupMode"] = "aot"
                     if OCR_TEXT_ROOM and container_resolution == "resolved-local-split" and img is not None:
                         if page_gray is None:
                             page_gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)

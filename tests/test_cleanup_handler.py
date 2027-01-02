@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
+import pytest
 
 from worker.handlers.cleanup import process_cleanup
 from worker.services.cleanup_reconstruct import CleanupResult, CleanupUncertain
@@ -282,3 +283,38 @@ def test_the_job_halo_switch_reaches_reconstruction_and_falls_back_to_the_env_de
     ):
         process_cleanup({**_job(source, regions), "cleanupHaloGrow": False})
     assert reconstruct.call_args.kwargs["config"].halo_grow is False
+
+
+@pytest.mark.parametrize(
+    ("job_mode", "region_mode", "expected"),
+    [
+        ("auto", "aot", "aot"),
+        ("auto", None, "auto"),
+        # Only a redraw can be asked for.
+        ("auto", "telea", "auto"),
+        # A mode the user picked wins.
+        ("telea", "aot", "telea"),
+    ],
+)
+def test_a_region_can_ask_for_a_redraw_under_auto(job_mode, region_mode, expected):
+    source = _source_bytes()
+    region = {
+        "regionId": "a",
+        "inputDigest": "a-digest",
+        "x": 1,
+        "y": 2,
+        "width": 3,
+        "height": 4,
+        "policyAction": "replace",
+    }
+    if region_mode:
+        region["cleanupMode"] = region_mode
+    with (
+        patch("worker.handlers.cleanup.requests.get", return_value=MagicMock(content=source)),
+        patch("worker.handlers.cleanup.requests.post", return_value=MagicMock()),
+        patch("worker.handlers.cleanup.acquire_lock"),
+        patch("worker.handlers.cleanup.reconstruct_region", return_value=None) as reconstruct,
+    ):
+        process_cleanup(_job(source, [region]) | {"cleanupMode": job_mode})
+
+    assert reconstruct.call_args.kwargs["mode"] == expected
