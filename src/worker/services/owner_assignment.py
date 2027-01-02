@@ -344,21 +344,20 @@ def _outline_cuts_lines(
 ) -> bool:
     """Does the outline of the group's one balloon stop short, rather than the group leave the balloon?
 
-    Yes when most lines are proven inside it, and every other line is at least half inside the same
-    balloon and has the same letter size. The caller has already checked that the lines run on.
+    Yes when most lines are proven inside it, every other line is at least half inside the same
+    balloon, and all the lines, proven ones included, have the same letter size: a remark in smaller
+    letters is not one text with the speech beside it. The caller has already checked that the lines
+    run on.
     """
     proven = [member for member, identifier in zip(members, container_ids, strict=True) if identifier is not None]
     cut = [member for member, identifier in zip(members, container_ids, strict=True) if identifier is None]
     if len(proven) <= len(cut):
         return False
-    size = median(_line_thickness(member.quad) for member in proven)
-    for member in cut:
-        thickness = _line_thickness(member.quad)
-        if min(size, thickness) <= 0 or max(size, thickness) / min(size, thickness) > _MAX_CUT_LINE_SIZE_RATIO:
-            return False
-        if _quad_inside_fraction(member.quad, polygon) < _MIN_CUT_LINE_INSIDE_FRACTION:
-            return False
-    return True
+    sizes = [_line_thickness(member.quad) for member in members]
+    size = median(sizes)
+    if min(sizes) <= 0 or max(max(size, own) / min(size, own) for own in sizes) > _MAX_CUT_LINE_SIZE_RATIO:
+        return False
+    return all(_quad_inside_fraction(member.quad, polygon) >= _MIN_CUT_LINE_INSIDE_FRACTION for member in cut)
 
 
 def _line_thickness(quad: Sequence[tuple[float, float]]) -> float:

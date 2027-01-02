@@ -128,6 +128,19 @@ def test_cut_outline_leaves_out_a_side_note_in_smaller_letters():
     assert decision.reason == "incomplete-validated-container"
 
 
+def test_cut_outline_does_not_join_lettering_of_mixed_sizes():
+    """Large speech, a small remark beside it, and a cut column between them in size."""
+    balloon = {"id": "balloon", "format": "polygon", "points": _quad(0, 0, width=300, height=200)}
+    columns = [
+        _quad(200, 20, width=40, height=170),
+        _quad(165, 20, width=27, height=170),
+        _quad(120, 90, width=36, height=180),
+    ]
+    decision = _decision(groups=[[0, 1, 2]], quads=columns, recognition=[{}] * 3, masks=[balloon], cut_outline=True)[0]
+
+    assert decision.reason == "incomplete-validated-container"
+
+
 def test_cut_outline_leaves_out_a_column_mostly_outside_the_balloon():
     decision = _cut_outline_decision(_quad(130, 120, width=30, height=180))
 
