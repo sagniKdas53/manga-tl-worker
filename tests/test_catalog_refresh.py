@@ -1,6 +1,6 @@
 import copy
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 
@@ -8,8 +8,10 @@ from worker.provider_config import ProviderConfigLoader
 from worker.services import catalog_refresh
 from worker.services.catalog_refresh import (
     DOCUMENT_KEY,
+    LIVE_MODELS_KEY,
     MANAGED_BY,
     REPORT_KEY,
+    SYNCED_CHANNEL,
     CatalogRefresher,
     RefreshError,
     fetch,
@@ -131,11 +133,25 @@ def test_without_an_nvidia_catalog_the_nvidia_block_is_left_alone(document, open
     assert not any(line.startswith("nvidia/") for line in changes)
 
 
-def test_missing_default_aborts_the_whole_refresh(document, openrouter, nvidia):
+def test_a_missing_default_is_kept_and_the_rest_still_refreshes(document, openrouter, nvidia):
+    """A retired default used to abort the run, so one model froze every price and free list."""
     document = copy.deepcopy(document)
+    document["providers"]["openrouter"]["models"]["tl"].append({"id": "missing/default", "name": "Kept"})
     document["providers"]["openrouter"]["defaultTLModel"] = "missing/default"
-    with pytest.raises(RefreshError, match="defaults missing"):
-        refresh_document(document, openrouter, nvidia)
+    document["providers"]["nvidia"]["defaultTLModel"] = "nvidia/gone"
+
+    updated, changes = refresh_document(document, openrouter, nvidia)
+
+    tl = updated["providers"]["openrouter"]["models"]["tl"]
+    assert {"id": "missing/default", "name": "Kept"} in tl
+    assert any(entry["id"] == "free/text:free" for entry in tl)  # free models still refreshed
+    assert [e["id"] for e in updated["providers"]["nvidia"]["models"]["tl"]] == ["nvidia/live", "nvidia/gone"]
+    assert "openrouter: default model missing/default is not in the live catalog; kept as configured" in changes
+    assert catalog_refresh.defaults_missing(document, openrouter, nvidia) == [
+        "openrouter/missing/default",
+        "nvidia/nvidia/gone",
+    ]
+    assert catalog_refresh.defaults_missing(document, openrouter, None) == ["openrouter/missing/default"]
 
 
 def test_value_candidates_rank_paid_models_by_index_per_dollar():
@@ -185,6 +201,41 @@ def test_run_once_applies_publishes_and_stores(tmp_path, document, openrouter, n
     report = stored[REPORT_KEY]
     assert report["ok"] and report["changed"]
     assert set(report["valueCandidates"]) == {"tl", "qaLLM", "qaVLM", "ocr"}
+    assert report["defaultsMissing"] == []
+
+    live = stored[LIVE_MODELS_KEY]
+    assert live["openrouter"]["ids"] == sorted(m["id"] for m in openrouter)
+    assert live["nvidia"]["ids"] == ["nvidia/live"]
+    assert live["openrouter"]["fetchedAt"] == report["refreshedAt"]
+    assert call(SYNCED_CHANNEL, report["refreshedAt"]) in redis.publish.call_args_list
+
+
+def test_live_models_leave_out_a_provider_that_was_not_fetched(tmp_path, document, openrouter, monkeypatch):
+    """No NVIDIA key means NVIDIA's catalog is unknown, which must not read as "everything is gone"."""
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    loader = make_loader(tmp_path, document)
+    redis = MagicMock()
+    with patch.object(catalog_refresh, "fetch_catalogs", return_value=(openrouter, None)):
+        CatalogRefresher(loader, redis).run_once()
+
+    stored = {call.args[0]: json.loads(call.args[1]) for call in redis.set.call_args_list}
+    assert list(stored[LIVE_MODELS_KEY]) == ["openrouter"]
+
+
+def test_sync_now_fetches_once_for_clicks_close_together(tmp_path, document, openrouter, nvidia, monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-key")
+    loader = make_loader(tmp_path, document)
+    refresher = CatalogRefresher(loader, MagicMock())
+    with patch.object(catalog_refresh, "fetch_catalogs", return_value=(openrouter, nvidia)) as fetch_mock:
+        first = refresher.sync_now()
+        second = refresher.sync_now()
+    assert first["ok"] and second is first
+    assert fetch_mock.call_count == 1
+
+    refresher._last_run -= catalog_refresh.MIN_SYNC_INTERVAL_SECONDS + 1
+    with patch.object(catalog_refresh, "fetch_catalogs", return_value=(openrouter, nvidia)) as fetch_mock:
+        third = refresher.sync_now()
+    assert fetch_mock.call_count == 1 and third is not first
 
 
 def test_run_once_keeps_the_catalog_when_a_fetch_fails(tmp_path, document):
@@ -198,9 +249,10 @@ def test_run_once_keeps_the_catalog_when_a_fetch_fails(tmp_path, document):
 
     assert loader.raw_data == before
     stored = {call.args[0]: json.loads(call.args[1]) for call in redis.set.call_args_list}
-    assert list(stored) == [REPORT_KEY]
+    assert list(stored) == [REPORT_KEY]  # no live IDs from a failed fetch
     assert not stored[REPORT_KEY]["ok"]
     assert "empty catalog" in stored[REPORT_KEY]["error"]
+    assert call(SYNCED_CHANNEL, ANY) not in redis.publish.call_args_list
 
 
 def test_restore_reapplies_the_last_refresh_only_for_the_same_file(tmp_path, document, openrouter, nvidia):

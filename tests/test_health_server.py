@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -324,3 +324,14 @@ def test_health_endpoint():
         data = response.json()
         assert data["status"] == "healthy"
         assert data["redis"] == "connected"
+
+
+def test_catalog_sync_needs_the_secret_and_returns_the_report():
+    assert client.post("/api/v1/catalog/sync").status_code == 401
+
+    refresher = MagicMock()
+    refresher.sync_now.return_value = {"ok": True, "changes": ["x"], "refreshedAt": "t"}
+    with patch("worker.services.catalog_refresh.get_refresher", return_value=refresher):
+        response = client.post("/api/v1/catalog/sync", headers={"WORKER_API_SECRET": "test_secret"})
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "changes": ["x"], "refreshedAt": "t"}

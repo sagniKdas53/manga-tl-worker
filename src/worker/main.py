@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 
 import worker.concurrency as conc
-from worker.config import HEALTH_PORT, MODEL_TTL, publish_provider_config, redis_client
+from worker.config import HEALTH_PORT, MODEL_TTL, publish_provider_config
 from worker.model_manager import model_manager
 from worker.schemas import JobSubmitRequest
 from worker.utils.lock import release_stale_node_locks
@@ -130,14 +130,13 @@ async def _periodic_catalog_refresh():
     Replaces the ``refresh-provider-models`` workflow that committed providers.json to main. The
     fetch and merge are blocking, so they run in a thread; the loop itself never raises.
     """
-    from worker.provider_config import get_config_loader
-    from worker.services.catalog_refresh import CatalogRefresher
+    from worker.services.catalog_refresh import get_refresher
 
     if CATALOG_REFRESH_INTERVAL_HOURS <= 0:
         logger.info("[Worker] Catalog refresh is off (CATALOG_REFRESH_INTERVAL_HOURS=0).")
         return
 
-    refresher = CatalogRefresher(get_config_loader(), redis_client)
+    refresher = get_refresher()
     # A restart should not lose last night's refresh: re-apply it before the first fetch.
     if await asyncio.to_thread(refresher.restore):
         await asyncio.to_thread(publish_provider_config)
@@ -177,6 +176,7 @@ async def health():
             content={"status": "seeding", "uptime_seconds": int(_time.time() - conc.START_TIME)},
         )
 
+    # Read at call time, not import time, so a patched or reconnected client is the one asked.
     from worker.config import redis_client
 
     try:
@@ -230,6 +230,19 @@ async def capabilities():
         "active_light_jobs": conc.ACTIVE_LIGHT_JOBS,
         "overflow_light_jobs": max(0, conc.ACTIVE_LIGHT_JOBS - conc.MAX_LIGHT_SLOTS),
     }
+
+
+@app.post("/api/v1/catalog/sync", dependencies=[Depends(verify_auth)])
+async def catalog_sync():
+    """Refresh the provider catalog now ("Sync models now") and return the run's report.
+
+    The same run the daily timer does, sharing its lock: a click during a timed run waits for it,
+    and a click within a minute of the last run gets that run's report without fetching again.
+    Works with the timer turned off, since an explicit request is not a schedule.
+    """
+    from worker.services.catalog_refresh import get_refresher
+
+    return await asyncio.to_thread(get_refresher().sync_now)
 
 
 @app.post("/api/v1/jobs/submit", status_code=202, dependencies=[Depends(verify_auth)])
