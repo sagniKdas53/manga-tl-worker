@@ -30,10 +30,11 @@ def balloon_join(config: GroupingConfig, context: GroupingContext, budget: float
     """A ``GroupingContext.group_join`` callable for one balloon. ``budget`` is in characters;
     no joined group holds more than ``max_lines`` pieces."""
     trial_config = replace(config, threshold_ratio=budget)
-    trial_context = replace(context, group_join=None)
+    # The bigger budget reaches a neighbouring balloon's text, so a pair may be judged more strictly.
+    trial_context = replace(context, group_join=None, owner_veto=context.join_veto or context.owner_veto)
 
     def join(groups: list[list[int]], regions: list) -> list[list[int]]:
-        return join_balloon_groups(groups, regions, trial_config, trial_context, wall, max_lines)
+        return join_balloon_groups(groups, regions, trial_config, trial_context, wall, max_lines, context.owner_veto)
 
     return join
 
@@ -45,8 +46,11 @@ def join_balloon_groups(
     trial_context: GroupingContext,
     wall: Wall | None,
     max_lines: int,
+    record_veto: Callable[[list[int], list], str | None] | None = None,
 ) -> list[list[int]]:
-    """Join pairs of ``groups`` until no pair joins. The joined group takes the first one's place."""
+    """Join pairs of ``groups`` until no pair joins. The joined group takes the first one's place.
+
+    ``record_veto`` writes the final groups' owner decisions; it defaults to the trials' veto."""
     groups = [list(group) for group in groups]
     joined_any = False
     changed = True
@@ -65,9 +69,10 @@ def join_balloon_groups(
             del groups[b]
             joined_any = changed = True
             break
-    if joined_any and trial_context.owner_veto is not None:
+    record_veto = record_veto or trial_context.owner_veto
+    if joined_any and record_veto is not None:
         # Record the joined groups' owner decisions on the real pieces; the trials judged copies.
         for group in groups:
             if len(group) > 1:
-                trial_context.owner_veto(group, regions)
+                record_veto(group, regions)
     return groups

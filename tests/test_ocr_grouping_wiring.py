@@ -9,6 +9,8 @@ Measurements behind the values: docs/region_waist_probe_2026-08-09.md and
 corpus/runs/2026-08-09/region-grouping/.
 """
 
+from unittest.mock import MagicMock, patch
+
 import numpy as np
 import pytest
 
@@ -20,6 +22,7 @@ from worker.handlers.ocr import (
     merge_threshold_for,
     owner_aware_grouping_context,
     partition_unmatched_fragments_by_panel,
+    process_ocr,
 )
 from worker.services.bubble_geometry import bubble_grouping_context, mask_solidity
 from worker.services.fragment_grouping import GroupingConfig, group_fragments
@@ -307,3 +310,71 @@ def test_a_fragment_id_does_not_move_when_the_pipeline_annotates_the_fragment():
 
     assert fragment_id(annotated) == fragment_id(plain)
     assert _source_fields(plain) == plain, "nothing OCR itself reported is dropped"
+
+
+def test_the_cut_outline_rule_never_reaches_the_balloon_join():
+    """The join's bigger budget reaches a neighbouring balloon, so its check stays the strict one."""
+    balloon = [{"format": "polygon", "id": "b", "points": [[0, 0], [300, 0], [300, 200], [0, 200]]}]
+    regions = [
+        {
+            "fragmentId": f"f{x}",
+            "text": "あ",
+            "confidence": 1.0,
+            "x": x,
+            "y": y,
+            "width": 30,
+            "height": h,
+            "sourceQuad": [[x, y], [x + 30, y], [x + 30, y + h], [x, y + h]],
+        }
+        for x, y, h in ((200, 20, 170), (165, 20, 170), (130, 90, 180))
+    ]
+
+    context = owner_aware_grouping_context(None, balloon, cut_outline=True)
+    assert context.owner_veto is not None and context.join_veto is not None
+    assert context.owner_veto([0, 1, 2], regions) is None
+    assert context.join_veto([0, 1, 2], regions) == "incomplete-validated-container"
+    assert owner_aware_grouping_context(None, balloon, cut_outline=False).join_veto is None
+
+
+def _regions_for_balloon(points, columns):
+    """`process_ocr` on a page with one detector balloon and the given upright columns."""
+    image = np.full((600, 600, 3), 255, dtype=np.uint8)
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    box = [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
+    fragments = [([[x, y], [x + 30, y], [x + 30, y + h], [x, y + h]], "あ", 0.99) for x, y, h in columns]
+    with (
+        patch("worker.handlers.ocr.redis_client"),
+        patch("worker.handlers.ocr.requests.post") as post,
+        patch("worker.handlers.ocr.requests.get") as get,
+        patch("worker.handlers.ocr.download_image", return_value=b"dummy"),
+        patch("worker.handlers.ocr.downscale_for_ocr", return_value=(image, 1.0)),
+        patch("worker.handlers.ocr.parse_paddle_ocr_results", return_value=fragments),
+        patch("worker.handlers.ocr.model_manager.get_paddle_ocr_reader", return_value=MagicMock()),
+        patch(
+            "worker.handlers.ocr.detect_bubbles_yolo",
+            return_value=[{"bbox": box, "confidence": 0.99, "mask_polygon": points, "safe_rect": box}],
+        ),
+    ):
+        get.return_value = MagicMock(status_code=200, json=MagicMock(return_value={"panels": []}))
+        post.return_value = MagicMock(status_code=200)
+        process_ocr({"imageId": "i", "imageUrl": "http://dummy", "sourceLanguage": "ja", "readingDirection": "rtl"})
+        return post.call_args.kwargs["json"]["regions"]
+
+
+# The outline stops at y=300 and has a tail 14 thick running right to x=520.
+_TAILED = [[100, 100], [340, 100], [340, 190], [520, 197], [340, 204], [340, 300], [100, 300]]
+
+
+def test_text_kept_whole_past_a_cut_outline_is_fitted_to_the_body_and_redrawn():
+    [region] = _regions_for_balloon(_TAILED, [(270, 120, 170), (235, 120, 170), (200, 190, 180)])
+
+    assert region["bubbleX"] + region["bubbleWidth"] <= 355
+    assert region["safeTextX"] + region["safeTextW"] <= 355
+    assert region["ownershipProvenance"]["cleanupMode"] == "aot"
+
+
+def test_text_inside_its_outline_keeps_the_detector_box_and_the_usual_cleanup():
+    [region] = _regions_for_balloon(_TAILED, [(270, 120, 170), (235, 120, 170), (200, 120, 170)])
+
+    assert region["bubbleX"] + region["bubbleWidth"] == 520
+    assert "cleanupMode" not in region["ownershipProvenance"]

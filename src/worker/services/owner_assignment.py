@@ -18,6 +18,9 @@ from typing import Any, Literal
 
 OwnerState = Literal["assigned", "unknown"]
 
+# The reason recorded on every line of a group the cut-outline rule kept whole.
+CUT_OUTLINE_REASON = "cut-outline-continuous-lines"
+
 _MIN_ORIENTATION_ASPECT = 1.2
 _MAX_ANGLE_DELTA_DEGREES = 15.0
 _MIN_LATERAL_OVERLAP = 0.25
@@ -36,6 +39,12 @@ _STAGGERED_MAX_GAP = 0.5
 # rejects a quad that is half outside.
 _MIN_QUAD_INSIDE_FRACTION = 0.75
 _QUAD_SAMPLE_GRID = 16
+# With cut_outline: what an unproven line of a mostly proven group needs to stay in it. Measured
+# 2027-01-02 on 282 pages' OCR captures: the lines a detector outline cuts through are at least 0.62
+# inside and within 1.1x of the group's letter size. What must stay apart is either under 0.40 inside
+# or off in size: a neighbouring balloon's text 1.18x, a sound effect 1.47x, an aside 1.84x.
+_MIN_CUT_LINE_INSIDE_FRACTION = 0.5
+_MAX_CUT_LINE_SIZE_RATIO = 1.15
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,7 @@ def assign_captured_owners(
     scale_transform: Mapping[str, Any],
     join_split_lines: bool = False,
     staggered_lines: bool = False,
+    cut_outline: bool = False,
 ) -> list[OwnerDecision]:
     """Assign only evidence-backed text owners for captured OCR grouping candidates.
 
@@ -86,6 +96,9 @@ def assign_captured_owners(
     `staggered_lines` (B3, off by default) accepts lines that fail the neighbour-by-neighbour check
     when they still form one connected chain (see `_staggered_chain`): a balloon set as two
     paragraphs, one higher than the other.
+
+    `cut_outline` (off by default) keeps a group whose balloon outline the detector drew too short,
+    so that some of its lines are only partly inside (see `_outline_cuts_lines`).
     """
     count = len(fragment_ids)
     if len(raw_quads) != count or len(recognition) != count or len(regions) != count:
@@ -170,11 +183,15 @@ def assign_captured_owners(
         # the one proven container only after the candidate grouping has supplied proximity and
         # reading-order continuity. Never bridge two detector containers or a larger component.
         if None in container_ids:
-            if len(members) != 2 or container_ids.count(None) != 1:
+            container_id = next(iter(known_container_ids))
+            if len(members) == 2:
+                reason = "geometry-attached-continuous-lines"
+            elif cut_outline and _outline_cuts_lines(evidence, container_ids, dict(containers)[container_id]):
+                reason = CUT_OUTLINE_REASON
+            else:
                 decisions.append(_unknown(fragment_group_ids, "incomplete-validated-container", diagnostics))
                 continue
-            diagnostics["geometry_attached_container"] = next(iter(known_container_ids))
-            reason = "geometry-attached-continuous-lines"
+            diagnostics["geometry_attached_container"] = container_id
         else:
             reason = "validated-container-continuous-lines"
 
@@ -318,6 +335,49 @@ def _containing_container(
         if fraction >= _MIN_QUAD_INSIDE_FRACTION:
             matches.append(identifier)
     return (matches[0] if len(matches) == 1 else None), best
+
+
+def _outline_cuts_lines(
+    members: Sequence[_FragmentEvidence],
+    container_ids: Sequence[str | None],
+    polygon: Sequence[tuple[float, float]],
+) -> bool:
+    """Does the outline of the group's one balloon stop short, rather than the group leave the balloon?
+
+    Yes when most lines are proven inside it, every other line is at least half inside the same
+    balloon, and all the lines, proven ones included, have the same letter size: a remark in smaller
+    letters is not one text with the speech beside it. The caller has already checked that the lines
+    run on.
+    """
+    proven = [member for member, identifier in zip(members, container_ids, strict=True) if identifier is not None]
+    cut = [member for member, identifier in zip(members, container_ids, strict=True) if identifier is None]
+    if len(proven) <= len(cut):
+        return False
+    sizes = [_line_thickness(member.quad) for member in members]
+    size = median(sizes)
+    if min(sizes) <= 0 or max(max(size, own) / min(size, own) for own in sizes) > _MAX_CUT_LINE_SIZE_RATIO:
+        return False
+    return all(_quad_inside_fraction(member.quad, polygon) >= _MIN_CUT_LINE_INSIDE_FRACTION for member in cut)
+
+
+def _line_thickness(quad: Sequence[tuple[float, float]]) -> float:
+    """A line's letter size along its own slant; `character_size` reads a tilted line as thicker."""
+    a, b, c, d = quad
+    return min(math.dist(a, b) + math.dist(c, d), math.dist(b, c) + math.dist(d, a)) / 2
+
+
+def cut_outline_letter_size(provenance: Any) -> float | None:
+    """The letter size of a merged region the cut-outline rule kept whole, or `None` for any other."""
+    fragments = provenance.get("fragments") if isinstance(provenance, dict) else None
+    sizes = []
+    for fragment in fragments or []:
+        line = fragment.get("provenance") or {}
+        if (line.get("ownerDecision") or {}).get("reason") != CUT_OUTLINE_REASON:
+            return None
+        quad = line.get("sourceQuad")
+        if quad and len(quad) == 4:
+            sizes.append(_line_thickness(quad))
+    return median(sizes) if sizes else None
 
 
 def _quad_inside_fraction(quad: Sequence[tuple[float, float]], polygon: Sequence[tuple[float, float]]) -> float:

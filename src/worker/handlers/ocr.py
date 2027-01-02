@@ -32,6 +32,7 @@ from worker.config import (
     OCR_BALLOON_WALL_STROKE,
     OCR_COMPONENT_MAX_AREA_FRACTION,
     OCR_CONFIG,
+    OCR_CUT_OUTLINE,
     OCR_JOIN_SPLIT_LINES,
     OCR_LINE_READING_ORDER,
     OCR_MERGE_THRESHOLD,
@@ -53,7 +54,12 @@ from worker.config import (
 from worker.model_manager import get_local_ocr_backend, model_manager, resolve_local_ocr_model
 from worker.services.balloon_join import balloon_join
 from worker.services.bubble_detector import detect_bubbles_yolo
-from worker.services.bubble_geometry import bubble_grouping_context, gap_wall, simplify_mask_polygon
+from worker.services.bubble_geometry import (
+    body_outline,
+    bubble_grouping_context,
+    gap_wall,
+    simplify_mask_polygon,
+)
 from worker.services.fragment_grouping import (
     MIN_THRESHOLD_RATIO,
     GroupingConfig,
@@ -66,6 +72,7 @@ from worker.services.ocr import parse_paddle_ocr_results, parse_rapid_ocr_result
 from worker.services.ocr_capture import capture_observed_ocr_grouping
 from worker.services.owner_assignment import (
     assign_captured_owners,
+    cut_outline_letter_size,
     has_rotated_lines,
     split_at_column_steps,
     split_at_line_breaks,
@@ -216,14 +223,15 @@ def attach_live_owner_decisions(
     persist_groups=None,
     join_split_lines=OCR_JOIN_SPLIT_LINES,
     staggered_lines=OCR_STAGGERED_LINES,
+    cut_outline=OCR_CUT_OUTLINE,
 ):
     """Persist F01's decision with every member of each normal-runtime component.
 
     Every group is evaluated, but only the first ``persist_groups`` (all, by default) write their
     decision into the members' provenance. The owner veto evaluates one component against the
     rest as singletons; writing those singletons' decisions would overwrite what earlier
-    components recorded. ``join_split_lines`` (AUDIT-R21) and ``staggered_lines`` (B3) are passed to
-    the owner decision.
+    components recorded. ``join_split_lines`` (AUDIT-R21), ``staggered_lines`` (B3) and
+    ``cut_outline`` are passed to the owner decision.
     """
 
     raw_quads = [
@@ -239,6 +247,7 @@ def attach_live_owner_decisions(
         scale_transform={"ocr_to_source": {"scale_x": 1.0, "scale_y": 1.0}},
         join_split_lines=join_split_lines,
         staggered_lines=staggered_lines,
+        cut_outline=cut_outline,
     )
     persisted = candidate_groups if persist_groups is None else candidate_groups[:persist_groups]
     for decision, component in zip(decisions[: len(persisted)], persisted, strict=True):
@@ -256,6 +265,7 @@ def owner_aware_grouping_context(
     join_split_lines=OCR_JOIN_SPLIT_LINES,
     split_at_breaks=OCR_SPLIT_VETOED_AT_BREAKS,
     staggered_lines=OCR_STAGGERED_LINES,
+    cut_outline=OCR_CUT_OUTLINE,
 ):
     """Attach one F01 decision to each live component and veto unproven joins.
 
@@ -263,9 +273,10 @@ def owner_aware_grouping_context(
     supplies the only candidate container for this grouping call. A rejected decision can only
     split a component; it never promotes a merge or cleanup authority. With ``split_at_breaks``
     a rejected component is first cut where its lines break, and each run is decided again.
+    ``cut_outline`` applies to the grouping only, never to the balloon join.
     """
 
-    def owner_veto(component, regions):
+    def decide(component, regions, cut_outline):
         candidate_groups = [component] + [[index] for index in range(len(regions)) if index not in component]
         decision = attach_live_owner_decisions(
             regions,
@@ -274,8 +285,15 @@ def owner_aware_grouping_context(
             persist_groups=1,
             join_split_lines=join_split_lines,
             staggered_lines=staggered_lines,
+            cut_outline=cut_outline,
         )[0].to_dict()
         return None if decision["state"] == "assigned" else decision["reason"]
+
+    def owner_veto(component, regions):
+        return decide(component, regions, cut_outline)
+
+    def join_veto(component, regions):
+        return decide(component, regions, False)
 
     def owner_split(component, regions):
         quads = [
@@ -291,6 +309,7 @@ def owner_aware_grouping_context(
         owner_veto=owner_veto,
         page_area=base_context.page_area if base_context is not None else None,
         owner_split=owner_split if split_at_breaks else None,
+        join_veto=join_veto if cut_outline else None,
     )
 
 
@@ -723,6 +742,15 @@ def get_split_polygon(mask, bbox, img_w, img_h, margin=20):
     except Exception as e:
         logger.error(f"[OCR] Error splitting polygon: {e}")
         raise e
+
+
+def safe_rect_inside(polygon, img_w, img_h):
+    """The box of the polygon drawn in by `YOLO_MASK_EROSION`, or of the polygon if nothing is left."""
+    mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.array(polygon, dtype=np.int32)], 255)  # type: ignore
+    side = 2 * YOLO_MASK_EROSION + 1
+    eroded = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (side, side)), iterations=1)
+    return cv2.boundingRect(eroded if cv2.countNonZero(eroded) else mask)
 
 
 def detect_bubble_contour(img, ocr_x, ocr_y, ocr_w, ocr_h):
@@ -1275,17 +1303,7 @@ def process_ocr(job_data):
                         poly_pts = get_split_polygon(bubble_mask, r_box, img_w, img_h, margin=20)
                         if poly_pts:
                             sp_x, sp_y, sp_w, sp_h = cv2.boundingRect(np.array(poly_pts, dtype=np.int32))
-                            split_mask = np.zeros((img_h, img_w), dtype=np.uint8)
-                            cv2.fillPoly(split_mask, [np.array(poly_pts, dtype=np.int32)], 255)  # type: ignore
-                            erosion_px = YOLO_MASK_EROSION
-                            kernel_erode = cv2.getStructuringElement(
-                                cv2.MORPH_ELLIPSE,
-                                (2 * erosion_px + 1, 2 * erosion_px + 1),
-                            )
-                            eroded_split_mask = cv2.erode(split_mask, kernel_erode, iterations=1)
-                            if cv2.countNonZero(eroded_split_mask) == 0:
-                                eroded_split_mask = split_mask
-                            sx, sy, sw, sh = cv2.boundingRect(eroded_split_mask)
+                            sx, sy, sw, sh = safe_rect_inside(poly_pts, img_w, img_h)
                             container_resolution = "resolved-local-split"
                         else:
                             poly_pts = None
@@ -1298,11 +1316,24 @@ def process_ocr(job_data):
                             sx, sy, sw, sh = sp_x, sp_y, sp_w, sp_h
                             container_resolution = "review-local-split-failed"
 
+                    # A balloon kept whole past its cut outline: its lettering touches the border and
+                    # its box may take in the tail. Fit the text to the body, and have the border
+                    # redrawn where the lettering is erased from it; a flat fill leaves a gap there.
+                    letter_size = cut_outline_letter_size(r_sub.get("ownershipProvenance"))
+                    if letter_size:
+                        body = body_outline(poly_pts, letter_size, (img_w, img_h))
+                        if body:
+                            poly_pts = body
+                            sp_x, sp_y, sp_w, sp_h = cv2.boundingRect(np.array(body, dtype=np.int32))
+                            sx, sy, sw, sh = safe_rect_inside(body, img_w, img_h)
+
                     provenance = r_sub.get("ownershipProvenance")
                     if isinstance(provenance, dict):
                         provenance = provenance | {"containerResolution": container_resolution}
                     else:
                         provenance = {"containerResolution": container_resolution}
+                    if letter_size:
+                        provenance["cleanupMode"] = "aot"
                     if OCR_TEXT_ROOM and container_resolution == "resolved-local-split" and img is not None:
                         if page_gray is None:
                             page_gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
