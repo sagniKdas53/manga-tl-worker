@@ -429,6 +429,49 @@ def test_the_deadline_is_looked_up_for_the_model_really_called(monkeypatch, aske
     assert seen.call_args.args[4] == asked, "the call itself still resolves the model as before"
 
 
+def test_the_vision_call_gets_a_budget_for_every_region_it_asks_about(monkeypatch):
+    """The answer budget is set around the call, so the call's own thread (a copied context) sees it."""
+    from worker.handlers import qa
+    from worker.services.reasoning import current_answer_tokens
+
+    monkeypatch.setattr(qa, "_vlm_qa_prompt", lambda *a, **k: "prompt")
+    seen = []
+    monkeypatch.setattr(qa, "_ask_vlm_with_deadline", lambda *a, **k: seen.append(current_answer_tokens()))
+    ids = [f"r{i}" for i in range(12)]
+    ask = qa._vision_asker(
+        provider="openrouter",
+        api_key="k",
+        routing_strategy=None,
+        image_base64="img",
+        tiled=False,
+        qa_regions=[{"id": rid} for rid in ids[:10]],
+        uncertain_regions=[{"id": rid} for rid in ids[10:]],
+        uuid_by_label={str(i): rid for i, rid in enumerate(ids)},
+    )
+    ask("m/vlm", ids[:10], ids[10:], {})
+    assert seen == [12 * 200]
+    assert current_answer_tokens() == 500, "the budget ends with the call"
+
+
+def test_a_reasoning_effort_stretches_the_vision_deadline(no_backlog):
+    qa = no_backlog
+    from worker.services.reasoning import bind_effort, reset_effort
+
+    def slowish():
+        time.sleep(0.15)
+        return "reply"
+
+    with patch.object(qa, "QA_VLM_MODEL_DEADLINE_S", 0.05):
+        assert qa._ask_vlm_with_deadline("m/vlm", slowish, provider="openrouter") is None
+        token = bind_effort("high")
+        try:
+            # 0.05 s x 4 at "high" is long enough for the same reply.
+            assert qa._ask_vlm_with_deadline("m/vlm", slowish, provider="openrouter") == "reply"
+        finally:
+            reset_effort(token)
+    assert _wait_for(lambda: qa.calls_in_flight() == 0)
+
+
 @pytest.mark.parametrize("jobs, workers, expected", [("", "3", 3), ("x", "", 5), ("2", "3", 2), (None, None, 5)])
 def test_the_concurrency_setting_keeps_its_fallback_parsing(monkeypatch, jobs, workers, expected):
     from worker.handlers import qa
